@@ -20,8 +20,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class IndexWriterTest {
-    /** Small enough that a couple of thousand pages make a dozen segments. */
-    private static final IndexWriter.Config SMALL = new IndexWriter.Config(20_000, 10);
+    /** Small enough that a couple of thousand pages make a dozen segments, which are never merged. */
+    private static final IndexWriter.Config SMALL = new IndexWriter.Config(20_000, 1000);
 
     @TempDir
     Path dir;

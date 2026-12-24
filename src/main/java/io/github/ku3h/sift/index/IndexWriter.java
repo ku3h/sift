@@ -3,6 +3,7 @@ package io.github.ku3h.sift.index;
 import io.github.ku3h.sift.analysis.Analyzer;
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -29,6 +30,13 @@ import java.util.regex.Pattern;
  * survives a crash, until {@link #commit()} returns. A commit writes out whatever is still in memory and the
  * segments' new deletes, then a new commit file listing every segment. A crash at any moment leaves the last commit
  * readable, and the next writer to open the directory deletes whatever the crashed one left half done.
+ *
+ * <p>Segments are merged on a background thread, so a search only has to visit a few. The policy is Lucene's
+ * LogMergePolicy, simplified: going from the oldest segment, find the biggest segment left and every segment
+ * within three quarters of a "level" of it (a level is a factor of {@link Config#mergeFactor()} in size), and merge
+ * neighbouring runs of {@code mergeFactor} of them. Only neighbours merge, so documents keep the order they were
+ * added in. Pages deleted while a merge runs are carried over to the new segment, which drops the pages that were
+ * already deleted when it started. A merge's result becomes part of the index at the next commit.
  *
  * <p>Only one writer at a time: a lock on {@code write.lock} stops a second one, in this process or another, from
  * opening the same directory. Methods are synchronized, so threads can share a writer.
@@ -69,6 +77,10 @@ public final class IndexWriter implements Closeable {
     private final BitSet bufferDeleted = new BitSet();
     private boolean changed; // since the last commit
     private boolean closed;
+    private Merge running; // at most one merge at a time
+    private Throwable mergeFailure;
+    /** Runs on the merge thread before each merge writes anything. Tests use it to hold a merge part way. */
+    volatile Runnable beforeMerge = () -> { };
 
     /** A segment as the writer sees it, with deletes that may be newer than its last deletes file. */
     private static final class Segment {
@@ -77,6 +89,8 @@ public final class IndexWriter implements Closeable {
         DocBits deleted; // null while nothing is deleted
         int delCount;
         boolean dirty; // deleted has changes its deletes file doesn't
+        Merge merging; // the merge this segment is part of, if any
+        IntArray lateDeletes; // documents deleted since that merge started
 
         Segment(SegmentInfo info, SegmentReader reader) {
             this.info = info;
@@ -94,6 +108,28 @@ public final class IndexWriter implements Closeable {
             deleted.set(doc);
             delCount++;
             dirty = true;
+            if (merging != null) lateDeletes.add(doc);
+        }
+
+        int liveDocs() {
+            return info.maxDoc() - delCount;
+        }
+    }
+
+    /** Segments being merged into a new one, with their deletes as they were when it started. */
+    private static final class Merge {
+        final List<Segment> sources;
+        final List<SegmentInfo> infos;
+        final List<DocBits> deletedAtStart;
+        final String name;
+        volatile boolean aborted;
+
+        Merge(List<Segment> sources, String name) {
+            this.sources = List.copyOf(sources);
+            this.infos = sources.stream().map(source -> source.info).toList();
+            this.deletedAtStart = new ArrayList<>();
+            for (Segment source : sources) deletedAtStart.add(source.deleted == null ? null : source.deleted.copy());
+            this.name = name;
         }
     }
 
@@ -150,6 +186,7 @@ public final class IndexWriter implements Closeable {
     /** Adds a document. Readers see it once a commit after this returns. */
     public synchronized void add(Document document) throws IOException {
         ensureOpen();
+        checkMerges();
         if (docCount() >= MAX_DOCS) throw new IllegalStateException("the index already holds " + MAX_DOCS + " documents");
         int doc = buffer.add(document);
         bufferUrls.computeIfAbsent(document.url(), url -> new IntArray(1)).add(doc);
@@ -160,6 +197,7 @@ public final class IndexWriter implements Closeable {
     /** Deletes every document with this URL. Readers stop finding them once a commit after this returns. */
     public synchronized void delete(String url) throws IOException {
         ensureOpen();
+        checkMerges();
         IntArray buffered = bufferUrls.remove(url);
         if (buffered != null) {
             for (int i = 0; i < buffered.size(); i++) bufferDeleted.set(buffered.get(i));
@@ -186,8 +224,15 @@ public final class IndexWriter implements Closeable {
      */
     public synchronized void commit() throws IOException {
         ensureOpen();
+        checkMerges();
         flush();
         if (!changed) return;
+        // A segment whose pages are all deleted has nothing left to give; drop it rather than merge it.
+        segments.removeIf(segment -> {
+            boolean empty = segment.liveDocs() == 0 && segment.merging == null;
+            if (empty) closeQuietly(segment);
+            return empty;
+        });
         for (Segment segment : segments) {
             if (!segment.dirty) continue;
             SegmentInfo info = segment.info.withDeletes(segment.info.delGen() + 1, segment.delCount);
@@ -207,11 +252,59 @@ public final class IndexWriter implements Closeable {
         return segments.size();
     }
 
-    /** Closes the writer without committing: anything done since the last commit is dropped. */
+    /** Waits until no merge is running and none is due. */
+    public synchronized void waitForMerges() throws IOException {
+        ensureOpen();
+        while (running != null) {
+            try {
+                wait();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("interrupted while waiting for merges");
+            }
+        }
+        checkMerges();
+    }
+
+    /**
+     * Merges every segment into one, dropping deleted pages, in this thread. Searches over a single segment are the
+     * fastest, so it suits an index that's built once and then only read.
+     */
+    public void forceMerge() throws IOException {
+        Merge merge;
+        synchronized (this) {
+            ensureOpen();
+            checkMerges();
+            flush(); // which may start a merge of its own
+            waitForMerges();
+            boolean merged = segments.size() == 1 && segments.getFirst().delCount == 0;
+            if (segments.isEmpty() || merged) return;
+            merge = startMerge(segments);
+        }
+        runMerge(merge);
+        synchronized (this) {
+            checkMerges();
+        }
+    }
+
+    /**
+     * Closes the writer without committing: anything done since the last commit is dropped. A merge that's running
+     * is called off.
+     */
     @Override
     public synchronized void close() throws IOException {
         if (closed) return;
         closed = true;
+        boolean interrupted = false;
+        if (running != null) running.aborted = true;
+        while (running != null) {
+            try {
+                wait();
+            } catch (InterruptedException e) {
+                interrupted = true; // finish closing first: the merge thread still has files open
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
         IOException failure = new IOException("closing the index writer failed");
         for (Segment segment : segments) closeQuietly(segment, failure);
         segments.clear();
@@ -231,6 +324,10 @@ public final class IndexWriter implements Closeable {
 
     private void ensureOpen() {
         if (closed) throw new IllegalStateException("the index writer is closed");
+    }
+
+    private void checkMerges() throws IOException {
+        if (mergeFailure != null) throw new IOException("a background merge failed", mergeFailure);
     }
 
     private int docCount() {
@@ -254,6 +351,118 @@ public final class IndexWriter implements Closeable {
         buffer = new MemoryIndex(analyzer);
         bufferUrls.clear();
         bufferDeleted.clear();
+        maybeMerge();
+    }
+
+    /** Starts a merge on a background thread if one is due and none is running. */
+    private void maybeMerge() {
+        if (running != null || closed || mergeFailure != null) return;
+        List<Segment> run = findMerge();
+        if (run == null) return;
+        Merge merge = startMerge(run);
+        Thread.ofPlatform().name("sift-merge-" + merge.name).daemon(true).start(() -> runMerge(merge));
+    }
+
+    private Merge startMerge(List<Segment> sources) {
+        Merge merge = new Merge(sources, "seg" + nextSegment++);
+        for (Segment source : merge.sources) {
+            source.merging = merge;
+            source.lateDeletes = new IntArray(4);
+        }
+        running = merge;
+        return merge;
+    }
+
+    /** The oldest run of segments due a merge, as LogMergePolicy picks them, or null if none is. */
+    private List<Segment> findMerge() {
+        int factor = config.mergeFactor();
+        int count = segments.size();
+        double[] levels = new double[count];
+        for (int i = 0; i < count; i++) {
+            levels[i] = Math.log(Math.max(1, segments.get(i).liveDocs())) / Math.log(factor);
+        }
+        int start = 0;
+        while (start < count) {
+            double top = levels[start];
+            for (int i = start + 1; i < count; i++) top = Math.max(top, levels[i]);
+            int upto = count - 1; // the last segment on the top level
+            while (levels[upto] < top - 0.75) upto--;
+            for (int end = start + factor; end <= upto + 1; start = end, end = start + factor) {
+                List<Segment> run = segments.subList(start, end);
+                if (run.stream().allMatch(segment -> segment.merging == null)) return new ArrayList<>(run);
+            }
+            start = upto + 1;
+        }
+        return null;
+    }
+
+    /** Writes the merged segment, without holding the writer's lock, then hands it to {@link #finishMerge}. */
+    private void runMerge(Merge merge) {
+        SegmentInfo info = null;
+        Throwable failure = null;
+        try {
+            beforeMerge.run();
+            // A merge reads every byte of its sources anyway; checking them first means damage is never copied on.
+            for (SegmentInfo source : merge.infos) SegmentReader.verifySegmentFiles(dir, source);
+            List<SegmentReader> readers = merge.sources.stream().map(source -> source.reader).toList();
+            info = SegmentWriter.write(dir, merge.name, readers, merge.deletedAtStart, () -> merge.aborted);
+        } catch (Throwable t) {
+            failure = t;
+        }
+        finishMerge(merge, info, failure);
+    }
+
+    private synchronized void finishMerge(Merge merge, SegmentInfo info, Throwable failure) {
+        try {
+            if (failure != null || merge.aborted) {
+                if (failure != null && !(failure instanceof SegmentWriter.Aborted)) mergeFailure = failure;
+                if (info != null) deleteFiles(info);
+                return;
+            }
+            Segment merged = null;
+            if (info != null) {
+                merged = new Segment(info, SegmentReader.open(dir, info));
+                carryOverDeletes(merge, merged);
+            }
+            int at = segments.indexOf(merge.sources.getFirst());
+            segments.subList(at, at + merge.sources.size()).clear();
+            if (merged != null) segments.add(at, merged);
+            for (Segment source : merge.sources) closeQuietly(source);
+            changed = true;
+        } catch (IOException | RuntimeException e) {
+            mergeFailure = e;
+            if (info != null) deleteFiles(info);
+        } finally {
+            for (Segment source : merge.sources) {
+                source.merging = null;
+                source.lateDeletes = null;
+            }
+            running = null;
+            notifyAll();
+            maybeMerge();
+        }
+    }
+
+    /** Marks the pages deleted while the merge ran, which it copied, as deleted in the new segment too. */
+    private static void carryOverDeletes(Merge merge, Segment merged) {
+        int next = 0;
+        for (int i = 0; i < merge.sources.size(); i++) {
+            Segment source = merge.sources.get(i);
+            DocBits before = merge.deletedAtStart.get(i);
+            int[] newDocs = new int[source.info.maxDoc()];
+            for (int doc = 0; doc < newDocs.length; doc++) newDocs[doc] = before != null && before.get(doc) ? -1 : next++;
+            for (int k = 0; k < source.lateDeletes.size(); k++) merged.delete(newDocs[source.lateDeletes.get(k)]);
+        }
+    }
+
+    private void deleteFiles(SegmentInfo info) {
+        for (String name : info.files()) {
+            try {
+                Files.deleteIfExists(dir.resolve(name));
+            } catch (IOException e) {
+                // The next sweep tries again.
+            }
+        }
     }
 
     /**
@@ -264,10 +473,12 @@ public final class IndexWriter implements Closeable {
     private void sweep() throws IOException {
         Set<String> keep = committed.files();
         for (Segment segment : segments) keep.addAll(segment.info.files());
+        String merging = running == null ? null : running.name + ".";
         try (DirectoryStream<Path> files = Files.newDirectoryStream(dir)) {
             for (Path file : files) {
                 String name = file.getFileName().toString();
                 if (!OWN_FILE.matcher(name).matches() || keep.contains(name)) continue;
+                if (merging != null && name.startsWith(merging)) continue; // being written right now
                 try {
                     Files.deleteIfExists(file);
                 } catch (IOException e) {
@@ -282,6 +493,15 @@ public final class IndexWriter implements Closeable {
             segment.reader.close();
         } catch (IOException e) {
             failure.addSuppressed(e);
+        }
+    }
+
+    /** Closes a segment that's no longer part of the index. Closing a file only read from doesn't fail in practice. */
+    private static void closeQuietly(Segment segment) {
+        try {
+            segment.reader.close();
+        } catch (IOException e) {
+            // Nothing was written through it, so nothing is lost.
         }
     }
 }

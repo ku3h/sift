@@ -122,10 +122,17 @@ final class SegmentReader implements IndexReader, SegmentSource, Closeable {
 
     /** Reads every file of the segment, deletes included, and checks each against its checksum. */
     static void verify(Path dir, SegmentInfo info) throws IOException {
-        for (String name : info.files()) {
-            try (IndexFile file = IndexFile.open(dir.resolve(name))) {
-                FileFormat.verifyChecksum(file);
-            }
+        for (String name : info.files()) verify(dir.resolve(name));
+    }
+
+    /** Checks the six files that never change, leaving out the deletes, which a writer may be replacing. */
+    static void verifySegmentFiles(Path dir, SegmentInfo info) throws IOException {
+        for (String extension : SegmentInfo.EXTENSIONS) verify(dir.resolve(info.file(extension)));
+    }
+
+    private static void verify(Path path) throws IOException {
+        try (IndexFile file = IndexFile.open(path)) {
+            FileFormat.verifyChecksum(file);
         }
     }
 

@@ -25,7 +25,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class DeleteTest {
-    private static final IndexWriter.Config SMALL = new IndexWriter.Config(20_000, 10);
+    /** Segments flush and merge often, so deletes land on segments that are being merged. */
+    private static final IndexWriter.Config SMALL = new IndexWriter.Config(5_000, 3);
 
     @TempDir
     Path dir;
