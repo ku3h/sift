@@ -2,9 +2,14 @@ package io.github.ku3h.sift.store;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.FileSystemException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Objects;
 import java.util.zip.CRC32C;
@@ -32,6 +37,7 @@ public final class FileOut extends DataOut implements Closeable {
     }
 
     private static final boolean WINDOWS = System.getProperty("os.name", "").startsWith("Windows");
+    private static final int REPLACE_ATTEMPTS = 200; // about two seconds of waiting, at most
 
     /**
      * Forces a directory's list of names to disk, so files just created or renamed in it survive a power cut. Does
@@ -41,6 +47,30 @@ public final class FileOut extends DataOut implements Closeable {
         if (WINDOWS) return;
         try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
             channel.force(true);
+        }
+    }
+
+    /**
+     * Renames a file in one step, replacing the file already at {@code to}. Windows refuses to replace a file while
+     * anyone has it open, even for a moment, and readers open the commit file briefly to see which commit is the
+     * latest. So on Windows a refusal means waiting a millisecond or so and trying again, for about two seconds.
+     */
+    public static void replace(Path from, Path to) throws IOException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                Files.move(from, to, StandardCopyOption.ATOMIC_MOVE);
+                return;
+            } catch (FileSystemException e) {
+                // "access denied", or the plain kind that means the file is in use; never a missing file and the like
+                boolean inUse = e instanceof AccessDeniedException || e.getClass() == FileSystemException.class;
+                if (!WINDOWS || !inUse || attempt == REPLACE_ATTEMPTS) throw e;
+            }
+            try {
+                Thread.sleep(Math.min(attempt, 10));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("interrupted while waiting to replace " + to);
+            }
         }
     }
 

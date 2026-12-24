@@ -10,11 +10,16 @@ import io.github.ku3h.sift.search.QueryParser;
 import io.github.ku3h.sift.search.Searcher;
 import io.github.ku3h.sift.store.CorruptIndexException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -42,6 +47,31 @@ class IndexWriterTest {
             assertEquals(0, index.docCount());
             assertEquals(0, index.generation());
             assertEquals(0, new Searcher(index, Bm25.DEFAULT).search(new QueryParser(Corpus.ENGLISH).parse("x"), 10).totalMatches());
+        }
+    }
+
+    @Test
+    void commitsWhileAReaderHasTheCommitFileOpen() throws Exception {
+        try (IndexWriter writer = writer()) {
+            writer.update(new Document("https://example.com/1", "One", "The first page."));
+            writer.commit();
+            // A reader looking at which commit is the latest. Windows won't let the next commit replace the file
+            // until the reader lets go, which here is a tenth of a second later.
+            FileChannel reading = FileChannel.open(dir.resolve(Commit.FILE), StandardOpenOption.READ);
+            CompletableFuture<Void> letGo = CompletableFuture.runAsync(() -> {
+                try {
+                    reading.close();
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }, CompletableFuture.delayedExecutor(100, TimeUnit.MILLISECONDS));
+            writer.update(new Document("https://example.com/2", "Two", "The second page."));
+            writer.commit();
+            letGo.join();
+        }
+        try (DiskIndex index = DiskIndex.open(dir)) {
+            assertEquals(2, index.generation());
+            assertEquals(2, index.docCount());
         }
     }
 

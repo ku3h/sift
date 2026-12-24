@@ -9,7 +9,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -89,7 +88,7 @@ record Commit(long generation, int nextSegment, List<SegmentInfo> segments) {
             out.finish();
         }
         FileOut.syncDirectory(dir); // the names of the segment files this commit lists are on disk first
-        Files.move(temp, dir.resolve(FILE), StandardCopyOption.ATOMIC_MOVE);
+        FileOut.replace(temp, dir.resolve(FILE));
         FileOut.syncDirectory(dir); // and then the rename
     }
 

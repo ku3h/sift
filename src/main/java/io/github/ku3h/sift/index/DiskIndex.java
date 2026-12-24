@@ -4,6 +4,7 @@ import io.github.ku3h.sift.store.FileFormat;
 import io.github.ku3h.sift.store.IndexFile;
 import java.io.Closeable;
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -53,7 +54,8 @@ public final class DiskIndex implements IndexReader, Closeable {
     /** Opens the current commit. A directory with no commit yet opens as an empty index. */
     public static DiskIndex open(Path dir) throws IOException {
         // Between reading the commit and opening its segments, a writer can commit again and delete files the old
-        // commit used. Then a file is missing, and reading the new commit and starting over fixes it.
+        // commit used. Then a file is missing, and reading the new commit and starting over fixes it. On Windows a
+        // deleted file that someone still has open can linger, and opening it is "access denied" instead.
         for (int attempt = 1; ; attempt++) {
             Commit commit = Commit.read(dir);
             if (commit == null) return new DiskIndex(dir, 0, List.of());
@@ -61,7 +63,7 @@ public final class DiskIndex implements IndexReader, Closeable {
             try {
                 for (SegmentInfo info : commit.segments()) readers.add(SegmentReader.open(dir, info));
                 return new DiskIndex(dir, commit.generation(), readers);
-            } catch (NoSuchFileException e) {
+            } catch (NoSuchFileException | AccessDeniedException e) {
                 closeQuietly(readers, e);
                 Commit now = Commit.read(dir);
                 boolean replaced = now != null && now.generation() != commit.generation();
