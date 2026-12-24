@@ -6,6 +6,7 @@ import io.github.ku3h.sift.store.FileIn;
 import io.github.ku3h.sift.store.FileOut;
 import io.github.ku3h.sift.store.IndexFile;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 
 /** Reads and writes the file that marks a segment's deleted documents: one bit per document. */
@@ -20,12 +21,22 @@ final class DeletesFile {
         if (deleted.size() != info.maxDoc() || deleted.count() != info.delCount()) {
             throw new IllegalArgumentException("deletes don't match " + info);
         }
-        try (FileOut out = FileOut.create(dir.resolve(info.deletesFile()))) {
+        Path path = dir.resolve(info.deletesFile());
+        FileOut out = FileOut.create(path);
+        try {
             FileFormat.writeHeader(out, TYPE, info.id());
             out.writeVInt(info.maxDoc());
             out.writeVInt(info.delCount());
             for (long word : deleted.words()) out.writeLong(word);
             out.finish();
+        } catch (IOException | RuntimeException e) {
+            try {
+                out.close();
+                Files.deleteIfExists(path); // half written, so the next try can write it whole
+            } catch (IOException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
         }
     }
 

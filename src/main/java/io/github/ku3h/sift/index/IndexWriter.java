@@ -11,8 +11,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -21,10 +24,11 @@ import java.util.regex.Pattern;
  * Adds documents to the index on disk.
  *
  * <p>New documents gather in an index in memory, and once it holds about {@link Config#flushTokens()} terms it's
- * written out as a new segment. Nothing a writer does is visible to readers, or survives a crash, until
- * {@link #commit()} returns. A commit writes out whatever is still in memory, then a new commit file listing every
- * segment. A crash at any moment leaves the last commit readable, and the next writer to open the directory deletes
- * whatever the crashed one left half done.
+ * written out as a new segment. Pages are deleted or replaced by URL: a deleted page's bit is set in its segment,
+ * and the segment gets a new deletes file at the next commit. Nothing a writer does is visible to readers, or
+ * survives a crash, until {@link #commit()} returns. A commit writes out whatever is still in memory and the
+ * segments' new deletes, then a new commit file listing every segment. A crash at any moment leaves the last commit
+ * readable, and the next writer to open the directory deletes whatever the crashed one left half done.
  *
  * <p>Only one writer at a time: a lock on {@code write.lock} stops a second one, in this process or another, from
  * opening the same directory. Methods are synchronized, so threads can share a writer.
@@ -61,17 +65,35 @@ public final class IndexWriter implements Closeable {
     private Commit committed;
     private int nextSegment;
     private MemoryIndex buffer;
+    private final Map<String, IntArray> bufferUrls = new HashMap<>();
+    private final BitSet bufferDeleted = new BitSet();
     private boolean changed; // since the last commit
     private boolean closed;
 
-    /** A segment as the writer sees it. */
+    /** A segment as the writer sees it, with deletes that may be newer than its last deletes file. */
     private static final class Segment {
-        final SegmentInfo info;
+        SegmentInfo info;
         final SegmentReader reader;
+        DocBits deleted; // null while nothing is deleted
+        int delCount;
+        boolean dirty; // deleted has changes its deletes file doesn't
 
         Segment(SegmentInfo info, SegmentReader reader) {
             this.info = info;
             this.reader = reader;
+            this.deleted = reader.deleted() == null ? null : reader.deleted().copy();
+            this.delCount = info.delCount();
+        }
+
+        boolean isDeleted(int doc) {
+            return deleted != null && deleted.get(doc);
+        }
+
+        void delete(int doc) {
+            if (deleted == null) deleted = new DocBits(info.maxDoc());
+            deleted.set(doc);
+            delCount++;
+            dirty = true;
         }
     }
 
@@ -129,9 +151,33 @@ public final class IndexWriter implements Closeable {
     public synchronized void add(Document document) throws IOException {
         ensureOpen();
         if (docCount() >= MAX_DOCS) throw new IllegalStateException("the index already holds " + MAX_DOCS + " documents");
-        buffer.add(document);
+        int doc = buffer.add(document);
+        bufferUrls.computeIfAbsent(document.url(), url -> new IntArray(1)).add(doc);
         changed = true;
         if (buffer.tokenCount() >= config.flushTokens()) flush();
+    }
+
+    /** Deletes every document with this URL. Readers stop finding them once a commit after this returns. */
+    public synchronized void delete(String url) throws IOException {
+        ensureOpen();
+        IntArray buffered = bufferUrls.remove(url);
+        if (buffered != null) {
+            for (int i = 0; i < buffered.size(); i++) bufferDeleted.set(buffered.get(i));
+            changed = true;
+        }
+        for (Segment segment : segments) {
+            for (int doc : segment.reader.docsWithUrl(url)) {
+                if (segment.isDeleted(doc)) continue;
+                segment.delete(doc);
+                changed = true;
+            }
+        }
+    }
+
+    /** Replaces every document with the new one's URL by the new one, in a single commit. */
+    public synchronized void update(Document document) throws IOException {
+        delete(document.url());
+        add(document);
     }
 
     /**
@@ -142,6 +188,13 @@ public final class IndexWriter implements Closeable {
         ensureOpen();
         flush();
         if (!changed) return;
+        for (Segment segment : segments) {
+            if (!segment.dirty) continue;
+            SegmentInfo info = segment.info.withDeletes(segment.info.delGen() + 1, segment.delCount);
+            DeletesFile.write(dir, info, segment.deleted);
+            segment.info = info;
+            segment.dirty = false;
+        }
         Commit next = new Commit(committed.generation() + 1, nextSegment, segments.stream().map(s -> s.info).toList());
         next.write(dir);
         committed = next;
@@ -189,11 +242,18 @@ public final class IndexWriter implements Closeable {
     /** Writes the documents in memory out as a new segment. */
     private void flush() throws IOException {
         if (buffer.docCount() == 0) return;
+        DocBits deleted = null;
+        if (!bufferDeleted.isEmpty()) {
+            deleted = new DocBits(buffer.docCount());
+            for (int doc = bufferDeleted.nextSetBit(0); doc >= 0; doc = bufferDeleted.nextSetBit(doc + 1)) deleted.set(doc);
+        }
         String name = "seg" + nextSegment++;
         SegmentInfo info = SegmentWriter.write(dir, name, List.of(new MemorySource(buffer)),
-                Collections.singletonList(null), () -> false);
+                Collections.singletonList(deleted), () -> false);
         if (info != null) segments.add(new Segment(info, SegmentReader.open(dir, info)));
         buffer = new MemoryIndex(analyzer);
+        bufferUrls.clear();
+        bufferDeleted.clear();
     }
 
     /**
