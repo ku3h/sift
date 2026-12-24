@@ -69,9 +69,20 @@ Segments are read through memory maps (`FileChannel.map`), so the operating syst
 
 ### 3. Search
 
-- **Queries.** Plain words, `"exact phrases"`, `-excluded` words, `OR`, and `title:` to search titles only.
-- **Ranking.** BM25 (k1 = 1.2, b = 0.75), with matches in the title weighted above matches in the body
-  (BM25F). Later, a PageRank score from the crawl's link graph as a small boost.
+- **Queries.** Every word is required, as in a web search engine. `OR` in capitals accepts either of two words
+  and binds tighter than the words around it, so `java OR kotlin tutorial` needs a tutorial in either language.
+  A minus leaves a word or phrase out, quotes find an exact phrase, and `title:` or `body:` looks in one field. A
+  word the analyzer splits, like "state-of-the-art", is searched as a phrase, and nothing typed is ever an error.
+  The ranking experiments use a second mode where any of the words may match, since requiring every word of a
+  sentence-long question would match almost nothing.
+- **Phrases** match on word positions within one field. Stopwords keep their place, so "university of
+  pennsylvania" also matches "university in pennsylvania".
+- **Ranking.** BM25F: a term's count in each field is weighted (a title match counts double for now) and adjusted
+  for the field's length against its average, then the fields are added up before repeats even out. The average
+  counts only pages that have the field, so pages without a title don't make every real title look long. k1 = 1.2
+  and b = 0.75 to start, until the Cranfield runs say otherwise. A phrase scores like a term that occurs as often
+  as the phrase does, with its terms' rareness added up. Equal scores go to the lower document number, so results
+  never shuffle between runs. Later, a PageRank score from the crawl's link graph as a small boost.
 - **Top results without scoring everything.** Documents are visited in order across all of a query's terms (WAND):
   a document whose best possible score can't reach the current top 10 is skipped without being scored. A test
   checks it returns exactly what scoring every document would, and the benchmark reports how many documents it
@@ -111,7 +122,7 @@ Porter's stemmer vocabulary (350 KB).
 
 - [x] Plan and Maven build.
 - [x] Analyzer: words, folding, stopwords, Porter stemmer.
-- [ ] Index in memory, BM25, boolean and phrase queries, query parser.
+- [x] Index in memory, BM25F, boolean and phrase queries, query parser.
 - [ ] Segments on disk: compression, memory maps, commits, merging, the crash test.
 - [ ] Crawler.
 - [ ] Server and search page, snippets, WAND.
