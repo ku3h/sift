@@ -15,4 +15,15 @@ public sealed interface Query {
             parts = List.copyOf(parts);
         }
     }
+
+    /**
+     * Documents that match every part of {@code must} and none of {@code mustNot}. Only the {@code must} parts add
+     * to the score, and with no {@code must} parts nothing matches.
+     */
+    record All(List<Query> must, List<Query> mustNot) implements Query {
+        public All {
+            must = List.copyOf(must);
+            mustNot = List.copyOf(mustNot);
+        }
+    }
 }

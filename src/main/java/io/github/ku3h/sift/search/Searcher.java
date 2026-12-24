@@ -55,7 +55,21 @@ public final class Searcher {
         return switch (query) {
             case Query.Term term -> termScorer(term.field(), term.term());
             case Query.Any any -> or(any.parts().stream().map(this::scorer).toList());
+            case Query.All all -> all(all);
         };
+    }
+
+    private Scorer all(Query.All all) {
+        if (all.must().isEmpty()) return new EmptyScorer(); // exclusions alone match nothing
+        Scorer matched = and(all.must().stream().map(this::scorer).toList());
+        Scorer excluded = or(all.mustNot().stream().map(this::scorer).toList());
+        if (matched instanceof EmptyScorer || excluded instanceof EmptyScorer) return matched;
+        return new NotScorer(matched, excluded);
+    }
+
+    private static Scorer and(List<Scorer> parts) {
+        if (parts.stream().anyMatch(part -> part instanceof EmptyScorer)) return new EmptyScorer();
+        return parts.size() == 1 ? parts.getFirst() : new AndScorer(parts);
     }
 
     private Scorer termScorer(Field only, String term) {
