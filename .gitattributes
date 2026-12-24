@@ -1,0 +1,3 @@
+# LF everywhere, so files and tests behave the same on every OS (and bash can run mvnw on Windows).
+* text=auto eol=lf
+*.cmd text eol=crlf

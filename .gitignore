@@ -1,0 +1,11 @@
+# Maven output
+target/
+
+# Downloaded test collections and corpora (fetched by scripts, never committed)
+data/
+
+# Editors and the OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
