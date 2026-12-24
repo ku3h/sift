@@ -203,8 +203,10 @@ public final class Main {
             Results results = new Searcher(reader, Bm25.DEFAULT).search(new QueryParser(Analyzer.english()).parse(query), limit);
             Duration took = Duration.ofNanos(System.nanoTime() - start);
             int total = results.totalMatches();
+            String count = !results.exact() ? String.format(Locale.ROOT, "At least %,d pages", total)
+                    : total == 1 ? "1 page" : String.format(Locale.ROOT, "%,d pages", total);
             String shown = query.contains("\"") ? query : "\"" + query + "\"";
-            out.printf(Locale.ROOT, "%s for %s (%s)%n", total == 1 ? "1 page" : String.format(Locale.ROOT, "%,d pages", total), shown, time(took));
+            out.printf(Locale.ROOT, "%s for %s (%s)%n", count, shown, time(took));
             int rank = 0;
             for (Hit hit : results.hits()) {
                 Document page = reader.document(hit.doc());

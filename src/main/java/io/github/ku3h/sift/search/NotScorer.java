@@ -37,6 +37,11 @@ final class NotScorer implements Scorer {
     }
 
     @Override
+    public double maxScore() {
+        return include.maxScore();
+    }
+
+    @Override
     public long cost() {
         return include.cost();
     }

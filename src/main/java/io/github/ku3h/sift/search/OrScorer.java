@@ -39,6 +39,18 @@ final class OrScorer implements Scorer {
     }
 
     @Override
+    public double maxScore() {
+        double sum = 0;
+        for (Scorer part : parts) sum += part.maxScore();
+        return sum;
+    }
+
+    /** The parts, in the order the query gave them. */
+    Scorer[] parts() {
+        return parts.clone();
+    }
+
+    @Override
     public long cost() {
         long cost = 0;
         for (Scorer part : parts) cost += part.cost();

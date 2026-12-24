@@ -38,6 +38,15 @@ final class Ranking {
         return bm25.weight(field) * freq / norm;
     }
 
+    /**
+     * The most a term this rare can score in any document: its score as the count grows without end, since
+     * {@code freq * (k1 + 1) / (k1 + freq)} only ever approaches {@code k1 + 1}. A hair is added, so rounding can
+     * never put a real score above it.
+     */
+    double maxScore(double idf) {
+        return idf * (bm25.k1() + 1) * (1 + 1e-9);
+    }
+
     /** A term's score in a document, from how rare it is and its combined count there. */
     double score(double idf, double freq) {
         if (freq == 0) return 0;

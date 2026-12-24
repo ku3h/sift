@@ -25,6 +25,11 @@ final class EmptyScorer implements Scorer {
     }
 
     @Override
+    public double maxScore() {
+        return 0;
+    }
+
+    @Override
     public double score() {
         throw new IllegalStateException("an empty scorer has no documents");
     }

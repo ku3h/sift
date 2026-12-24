@@ -50,6 +50,11 @@ final class Bm25fScorer implements Scorer {
     }
 
     @Override
+    public double maxScore() {
+        return ranking.maxScore(idf);
+    }
+
+    @Override
     public long cost() {
         long cost = 0;
         for (Postings field : postings) cost += field.cost();

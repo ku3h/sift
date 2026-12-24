@@ -56,6 +56,13 @@ final class AndScorer implements Scorer {
     }
 
     @Override
+    public double maxScore() {
+        double sum = 0;
+        for (Scorer part : parts) sum += part.maxScore();
+        return sum;
+    }
+
+    @Override
     public long cost() {
         return parts[0].cost(); // never more than its rarest part
     }
