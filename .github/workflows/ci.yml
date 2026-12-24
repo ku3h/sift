@@ -15,8 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Windows is here on purpose: it won't delete or replace a file that is still memory-mapped, and the index
-        # memory-maps its segment files. JDK 21 is the oldest Sift supports; 25 is the newest long-term release.
+        # Windows is here on purpose: it treats open files differently (deleting or replacing one in use), and the
+        # index deletes and replaces files as it commits and merges. JDK 21 is the oldest Sift supports; 25 is the
+        # newest long-term release.
         os: [ubuntu-latest, windows-latest]
         java: ['21', '25']
     steps:

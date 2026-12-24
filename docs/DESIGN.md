@@ -45,27 +45,48 @@ The same analyzer reads documents and queries, so both sides agree on what a ter
 ### 2. Index
 
 Documents arrive in a buffer in memory: for each term, a postings list of the documents that contain it, how
-often, and at which positions. When the buffer is full it is written out as a segment, a set of files that never
-change once written:
+often, and at which positions. When the buffer holds about two million terms it is written out as a segment, six
+files that never change once written:
 
-- **Term dictionary.** Sorted terms in blocks of 64, each block storing only what differs from the term before
-  it (front coding). The first term of every block stays in memory, so finding a term is a binary search plus a
-  scan of one block.
-- **Postings.** Document numbers stored as gaps from the previous one, as variable-length integers (a small gap
-  takes one byte), with skip entries every 128 documents so an AND query can jump ahead instead of reading
-  everything.
-- **Positions** in their own file, read only for phrase queries.
-- **Document lengths** (for BM25) and **stored fields** (URL, title, and text for snippets).
+- **Term dictionary.** Sorted terms in blocks of 64, each term storing only what differs from the one before it
+  (front coding). The first term of every block stays in memory, so finding a term is a binary search plus one
+  read and a scan of one block.
+- **Postings.** Document numbers stored as gaps from the previous one, as variable-length integers. The gap is
+  shifted left a bit, with the low bit set when the term occurs once in the document, as it does in most, so a
+  nearby document costs one byte. Every 128 documents a fixed-size skip entry says where the next block starts;
+  an AND query gallops through them and jumps, instead of reading everything before its target.
+- **Positions** in their own file, read only when a phrase query asks for them.
+- **Document lengths** for BM25, read into memory when a segment opens, and **stored pages** (URL, title, text),
+  compressed with DEFLATE in 32 KB blocks.
+- **URLs**: a sorted table from each URL to its documents, so a page can be deleted or replaced by its address.
 
-Segments are read through memory maps (`FileChannel.map`), so the operating system's page cache does the caching.
+Every file starts with a header (what it is, the format version, and the segment's random id, so a file can't be
+mistaken for another segment's) and ends with a CRC-32C checksum. Opening a segment checks the headers and
+footers; a merge, and `verify()`, check every byte.
 
-- **Merging.** Small segments are merged into bigger ones in the background, a few of similar size at a time, so
-  a search only has to visit a handful of segments.
-- **Deletes.** A deleted document is marked in its segment's bitset and dropped at the next merge.
-- **Commits.** New segment files are written and flushed to disk (`fsync`), then a new commit file listing the live
-  segments is written and renamed over the old one in a single step. A crash at any moment leaves the previous
-  commit readable. A test kills the process mid-write, many times, and checks every acknowledged document is still
-  there (the same idea as the crash test in my key-value engine).
+Segments are read with positional reads (`FileChannel.read` at an offset) through a small buffer per reader, and
+the operating system's page cache does the caching. The plan was memory maps, but Java 21 can't unmap a file on
+demand, and Windows won't delete a file that's still mapped, so merged-away segments would stay on disk until the
+garbage collector ran. Memory maps can come back if Sift moves to Java 22, whose `Arena` unmaps on demand.
+
+- **Commits.** New segment files are written and forced to disk (`fsync`), then a new commit file listing the
+  segments is written to `COMMIT.tmp`, forced to disk, and renamed over `COMMIT` in a single step. A crash at any
+  moment leaves the previous commit readable, and the next writer deletes whatever the crashed one left half done.
+  A lock file keeps out a second writer.
+- **Deletes.** A page is deleted or replaced by URL. Its bit is set in its segment, and at the next commit the
+  segment gets a new deletes file, one generation newer, so readers of the old commit keep the deletes they had.
+  Statistics such as the average page length still count deleted pages until a merge drops them, as Lucene's do.
+- **Merging.** After each flush the writer looks for segments to merge, as Lucene's LogMergePolicy does: from the
+  oldest, take the biggest segment left and every segment within three quarters of its size level, and merge
+  neighbouring runs of ten. Only neighbours merge, so pages keep the order they were added in. One merge runs at a
+  time, on its own thread, and pages deleted while it runs are carried over to the new segment.
+- **The crash test** starts a writer in a separate process and kills it at a random moment, again and again,
+  while it adds, replaces and deletes pages, flushes, merges and commits. After every kill the index has to open,
+  pass its checksums, and hold exactly what one commit held, at or after the last commit the writer reported:
+  nothing acknowledged lost, nothing half done, no page twice. It's the same idea as the crash test in my
+  key-value engine. CI kills the writer 20 times on every push, and `-Dsift.crashRuns=500` runs it longer. Killing
+  a process can't lose what it already handed to the operating system, so this tests the commit protocol and
+  recovery; surviving a power cut rests on fsync.
 
 ### 3. Search
 
@@ -123,7 +144,7 @@ Porter's stemmer vocabulary (350 KB).
 - [x] Plan and Maven build.
 - [x] Analyzer: words, folding, stopwords, Porter stemmer.
 - [x] Index in memory, BM25F, boolean and phrase queries, query parser.
-- [ ] Segments on disk: compression, memory maps, commits, merging, the crash test.
+- [x] Segments on disk: compression, commits, deletes, merging, the crash test.
 - [ ] Crawler.
 - [ ] Server and search page, snippets, WAND.
 - [ ] Evaluation and benchmarks, then a README with real numbers.
