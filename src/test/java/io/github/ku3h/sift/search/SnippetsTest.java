@@ -1,8 +1,10 @@
 package io.github.ku3h.sift.search;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.ku3h.sift.Fuzz;
 import io.github.ku3h.sift.analysis.Analyzer;
 import java.util.List;
 import java.util.Set;
@@ -88,6 +90,27 @@ class SnippetsTest {
         String snippet = marked(text, "target");
         assertTrue(snippet.contains("[target]"), snippet);
         assertTrue(snippet.length() <= Snippets.MAX_CHARS + 70, snippet.length() + " characters");
+    }
+
+    @Test
+    void cutsAWordLongerThanTheWholeBudget() {
+        // A long address or a block of encoded data is one "word" longer than the whole snippet may be.
+        Snippet blob = SNIPPETS.snippet("y".repeat(1000) + " and then words", PARSER.parse("missing"));
+        assertEquals("y".repeat(Snippets.MAX_CHARS) + "…", blob.text());
+        Snippet far = SNIPPETS.snippet("target " + "x".repeat(400) + " other", PARSER.parse("target other"));
+        assertTrue(far.text().length() <= Snippets.MAX_CHARS + 2, far.text().length() + " characters");
+        assertTrue(far.text().startsWith("target x"), far.text());
+        assertEquals(List.of(new Snippet.Highlight(0, 6)), far.highlights());
+        // Three characters, then emoji, which each take two chars: a cut at 300 would land inside one.
+        Snippet emoji = SNIPPETS.snippet("ab " + "😀".repeat(200), PARSER.parse("ab"));
+        assertFalse(Fuzz.hasLoneSurrogate(emoji.text()), "an emoji cut in half");
+        assertTrue(emoji.text().length() <= Snippets.MAX_CHARS + 1, emoji.text().length() + " characters");
+    }
+
+    @Test
+    void keepsOnlyAFewPunctuationMarksAroundTheWords() {
+        String snippet = SNIPPETS.snippet("(".repeat(5000) + "word" + ".".repeat(5000), PARSER.parse("word")).text();
+        assertEquals("…(((word...…", snippet);
     }
 
     @Test

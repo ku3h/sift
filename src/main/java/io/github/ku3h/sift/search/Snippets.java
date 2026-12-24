@@ -25,6 +25,7 @@ public final class Snippets {
     public static final int SCANNED = 100_000;
     /** The most characters a snippet aims for, unless the words it must show take more. */
     static final int MAX_CHARS = 300;
+    private static final int PUNCTUATION = 3; // brackets and stops kept at each end, at most
 
     private final Analyzer analyzer;
 
@@ -63,8 +64,21 @@ public final class Snippets {
 
         int from = words.get(first)[0];
         int to = words.get(last)[1];
-        while (from > 0 && isOpening(scanned.charAt(from - 1))) from--; // keep "(word" and "word." whole
-        while (to < scanned.length() && isClosing(scanned.charAt(to))) to++;
+        // Keep "(word" and "word." whole, but only a few marks of it: a page can have thousands of dots in a row.
+        for (int i = 0; i < PUNCTUATION && from > 0 && isOpening(scanned.charAt(from - 1)); i++) from--;
+        for (int i = 0; i < PUNCTUATION && to < scanned.length() && isClosing(scanned.charAt(to)); i++) to++;
+        if (to - from > MAX_CHARS) {
+            // One word longer than the whole budget, like a long address, or matches far apart: cut inside a word,
+            // around as many marked words as fit, and never through the middle of a character.
+            int[] marked = markedSpan(matches, from, to);
+            if (marked != null) {
+                int room = MAX_CHARS - Math.min(MAX_CHARS, marked[1] - marked[0]);
+                from = Math.max(from, Math.min(marked[0] - room / 2, to - MAX_CHARS));
+            }
+            to = from + MAX_CHARS;
+            if (Character.isLowSurrogate(scanned.charAt(from))) from++;
+            if (to < scanned.length() && Character.isLowSurrogate(scanned.charAt(to))) to--;
+        }
         StringBuilder shown = new StringBuilder();
         int shift = -from;
         if (from > 0) {
@@ -77,12 +91,23 @@ public final class Snippets {
         }
         if (to < text.length()) shown.append('…');
         List<Snippet.Highlight> highlights = new ArrayList<>();
-        for (Token match : matches) {
-            if (match.start() >= from && match.end() <= to) {
-                highlights.add(new Snippet.Highlight(match.start() + shift, match.end() + shift));
-            }
+        for (Token match : matches) { // a word cut short keeps the part of its mark that's shown
+            int start = Math.max(match.start(), from);
+            int end = Math.min(match.end(), to);
+            if (start < end) highlights.add(new Snippet.Highlight(start + shift, end + shift));
         }
         return new Snippet(shown.toString(), highlights);
+    }
+
+    /** Where the first match wholly inside {@code [from, to)} starts and the last one ends, or null if none is. */
+    private static int[] markedSpan(List<Token> matches, int from, int to) {
+        int[] span = null;
+        for (Token match : matches) {
+            if (match.start() < from || match.end() > to) continue;
+            if (span == null) span = new int[] {match.start(), match.end()};
+            else span[1] = Math.max(span[1], match.end());
+        }
+        return span;
     }
 
     /**
