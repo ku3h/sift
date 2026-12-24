@@ -55,8 +55,37 @@ public final class Searcher {
         return switch (query) {
             case Query.Term term -> termScorer(term.field(), term.term());
             case Query.Any any -> or(any.parts().stream().map(this::scorer).toList());
+            case Query.Phrase phrase -> phraseScorer(phrase);
             case Query.All all -> all(all);
         };
+    }
+
+    /**
+     * A phrase scores like a term whose count is how many times the phrase occurs, and whose rareness is the sum
+     * of its terms' rareness (Lucene does the same, since counting the documents holding a phrase takes a search).
+     */
+    private Scorer phraseScorer(Query.Phrase phrase) {
+        List<String> terms = phrase.terms();
+        int[] offsets = phrase.offsets().stream().mapToInt(Integer::intValue).toArray();
+        List<Field> fields = new ArrayList<>(FIELDS.length);
+        List<Postings> occurrences = new ArrayList<>(FIELDS.length);
+        for (Field field : FIELDS) {
+            if (phrase.field() != null && field != phrase.field()) continue;
+            Postings[] parts = new Postings[terms.size()];
+            boolean everyTerm = true;
+            for (int i = 0; i < parts.length && everyTerm; i++) {
+                parts[i] = index.postings(field, terms.get(i));
+                everyTerm = parts[i] != null;
+            }
+            if (everyTerm) {
+                fields.add(field);
+                occurrences.add(new PhrasePostings(parts, offsets));
+            }
+        }
+        if (occurrences.isEmpty()) return new EmptyScorer();
+        double idf = 0;
+        for (String term : terms) idf += ranking.idf(term);
+        return new Bm25fScorer(fields, occurrences, idf, ranking);
     }
 
     private Scorer all(Query.All all) {
