@@ -122,8 +122,8 @@ garbage collector ran. Memory maps can come back if Sift moves to Java 22, whose
 
 ### 4. Crawler
 
-The crawler starts from a few addresses and follows links, staying on their hosts (with or without `www.`), up to
-a thousand pages and ten links deep unless told otherwise. Each fetch runs on its own virtual thread (Java 21), so
+The crawler starts from a few addresses and follows links, staying on their hosts (with or without `www.`) and
+ports, up to a thousand pages and ten links deep unless told otherwise. Each fetch runs on its own virtual thread (Java 21), so
 many sites can be crawled at once without a thread pool to size, and a scheduler hands out requests as sites
 become free.
 
@@ -187,6 +187,49 @@ letting two requests to one site overlap, or turning off the near-duplicate chec
   up between two searches, and 320 searches from 8 clients while a writer commits 25 times and merges, after
   which every replaced commit has been closed.
 
+### 6. Hostile input
+
+Everything Sift reads from outside can be wrong on purpose or by accident: a page built to confuse parsers, a
+link to every port on a machine, a query full of broken escapes, a disk that flips a bit. Fuzz tests feed each
+reader random and hostile input and check what must always hold, not one expected answer:
+
+- **Addresses** never throw, and an accepted one is ASCII, http or https, the same when read again, and read the
+  same way by Java's `URI`, host included.
+- **HTML, `robots.txt` and responses** (random content types, character sets, cut-off gzip) fail only as I/O
+  errors, never make half a character, give only web links, and a robots file's crawl delay is never negative.
+- **WARC files** with bytes changed, cut out, repeated or cut off fail only as I/O errors.
+- **Queries** never fail, and WAND gives exactly what scoring every page gives, for any query.
+- **Snippets** stay within 300 characters, never cut a character in half, and keep their marks inside the text.
+- **The server**, sent random addresses (broken UTF-8, `%00`, script tags, odd request lines), answers 200, 400 or
+  404, never 500. Its JSON always parses, and every tag on its page is one the page itself writes, with no event
+  handlers and links only to itself or to web addresses.
+- **A damaged index**: a few bytes of a segment are changed, then it's opened and searched. Only the commit file
+  is checked in full on every open, so the damage reaches the code that decodes it, which has to report it, not
+  crash, hang or allocate a huge array.
+
+Each test uses a fixed seed, so a failure happens again on every run. A normal build tries 2,000 inputs a test (500
+for the server and the damaged index, which are slower), and `-Dsift.fuzz=40000` makes the hunt twenty times
+longer; every suite passes that too. Between them, the fuzz tests, a few attacks written by hand, and reading the
+code around what they caught found seven bugs. Each is fixed and has its own test now:
+
+- A crawler that followed a link to any port of a seed's host. Each port is a different server with its own
+  `robots.txt`, so a page could make it scan the machine's ports. It now stays on the seeds' ports.
+- A page with 5,000 links queued all of them, though the crawl could fetch only three more pages. It now queues
+  no more addresses than it can still fetch.
+- A snippet of 10,004 characters, from a word wrapped in 5,000 brackets and 5,000 dots, and others past 300 from
+  long words. Snippets now keep three marks of punctuation at each end and cut inside a word if they must, but
+  never between the two halves of an emoji.
+- Letters sent without escaping (curl sends `café` as raw UTF-8) read as `cafÃ©`, since the JDK's server reads
+  each byte as a character. They're now read as UTF-8. `limit` and `offset` also took `+5` and digits from other
+  scripts, because `Integer.parseInt` does; now they take plain digits only.
+- A changed byte in a postings file gave document 6,888 in a segment of 300, and the search crashed. Document
+  numbers now have to increase and stay inside the segment, a frequency can't claim more positions than the file
+  has bytes left, and positions have to increase.
+- A block of stored pages could claim to inflate to 2 GB, and Sift would make the array before finding out it
+  can't. Deflate can't expand data more than 1,032 times, so anything past that is now refused.
+- `sift search` on a damaged index printed a stack trace. It now says `sift: the index is damaged:` and what's
+  wrong, in one line.
+
 ## Measuring it
 
 - **Ranking quality.** The Cranfield collection: 1,400 abstracts of aerodynamics papers, 225 queries, and
@@ -207,4 +250,5 @@ Porter's stemmer vocabulary (350 KB).
 - [x] Segments on disk: compression, commits, deletes, merging, the crash test.
 - [x] Crawler: robots.txt, one request at a time per site, near-duplicates, WARC files, and a command line.
 - [x] Server and search page, snippets, WAND.
+- [x] Fuzz tests for everything that reads outside input, and fixes for what they found.
 - [ ] Evaluation and benchmarks, then a README with real numbers.

@@ -23,6 +23,11 @@ search libraries or services underneath.
   without crawling again. Its tests crawl sites served on the test machine, never the real web.
 - **Server.** A search page that works without JavaScript, and JSON at `/search?q=…` with snippets and timings. A
   new commit to the index shows up without a restart, and searches keep running while it lands.
+- **Hostile input.** Fuzz tests feed random and hostile input to everything that reads from outside: addresses,
+  HTML, `robots.txt`, WARC files, queries, the server, and index files damaged a few bytes at a time. With a few
+  attacks written by hand, they found seven bugs, from a 10,004-character snippet to a search that crashed on one
+  changed byte. Each is fixed and has its own test; the list is in the
+  [design notes](docs/DESIGN.md#6-hostile-input).
 
 Next up: measuring it. Ranking quality on a standard test collection with relevance judgments made by people, and
 speed on Simple English Wikipedia. The plan is in [docs/DESIGN.md](docs/DESIGN.md), and the numbers will go here.
