@@ -1,0 +1,227 @@
+package io.github.ku3h.sift.index;
+
+import io.github.ku3h.sift.analysis.Analyzer;
+import java.io.Closeable;
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Adds documents to the index on disk.
+ *
+ * <p>New documents gather in an index in memory, and once it holds about {@link Config#flushTokens()} terms it's
+ * written out as a new segment. Nothing a writer does is visible to readers, or survives a crash, until
+ * {@link #commit()} returns. A commit writes out whatever is still in memory, then a new commit file listing every
+ * segment. A crash at any moment leaves the last commit readable, and the next writer to open the directory deletes
+ * whatever the crashed one left half done.
+ *
+ * <p>Only one writer at a time: a lock on {@code write.lock} stops a second one, in this process or another, from
+ * opening the same directory. Methods are synchronized, so threads can share a writer.
+ */
+public final class IndexWriter implements Closeable {
+    /**
+     * How a writer behaves.
+     *
+     * @param flushTokens how many terms gather in memory before they're written out as a segment. More means fewer,
+     *                    bigger segments and more memory: a million terms take roughly 25 MB.
+     * @param mergeFactor how many segments of about the same size are merged into one at a time
+     */
+    public record Config(long flushTokens, int mergeFactor) {
+        public static final Config DEFAULT = new Config(2_000_000, 10);
+
+        public Config {
+            if (flushTokens < 1) throw new IllegalArgumentException("flushTokens must be at least 1, not " + flushTokens);
+            if (mergeFactor < 2) throw new IllegalArgumentException("mergeFactor must be at least 2, not " + mergeFactor);
+        }
+    }
+
+    /** The most documents an index can hold, deleted ones included until a merge drops them. */
+    public static final int MAX_DOCS = PostingsWriter.MAX_DOC + 1;
+
+    private static final String LOCK = "write.lock";
+    /** Files a writer makes, and so may delete. Anything else in the directory is left alone. */
+    private static final Pattern OWN_FILE = Pattern.compile("seg(\\d+)(?:\\.[a-z]+|_\\d+\\.del)|COMMIT\\.tmp");
+
+    private final Path dir;
+    private final Analyzer analyzer;
+    private final Config config;
+    private final FileChannel lock;
+    private final List<Segment> segments; // committed or flushed since, in document order
+    private Commit committed;
+    private int nextSegment;
+    private MemoryIndex buffer;
+    private boolean changed; // since the last commit
+    private boolean closed;
+
+    /** A segment as the writer sees it. */
+    private static final class Segment {
+        final SegmentInfo info;
+        final SegmentReader reader;
+
+        Segment(SegmentInfo info, SegmentReader reader) {
+            this.info = info;
+            this.reader = reader;
+        }
+    }
+
+    private IndexWriter(Path dir, Analyzer analyzer, Config config, FileChannel lock, Commit committed,
+                        List<Segment> segments, int nextSegment) {
+        this.dir = dir;
+        this.analyzer = analyzer;
+        this.config = config;
+        this.lock = lock;
+        this.committed = committed;
+        this.segments = segments;
+        this.nextSegment = nextSegment;
+        this.buffer = new MemoryIndex(analyzer);
+    }
+
+    public static IndexWriter open(Path dir, Analyzer analyzer) throws IOException {
+        return open(dir, analyzer, Config.DEFAULT);
+    }
+
+    /** Opens the index in a directory for writing, creating the directory if it doesn't exist. */
+    public static IndexWriter open(Path dir, Analyzer analyzer, Config config) throws IOException {
+        Files.createDirectories(dir);
+        FileChannel lock = FileChannel.open(dir.resolve(LOCK), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        List<Segment> segments = new ArrayList<>();
+        try {
+            FileLock held;
+            try {
+                held = lock.tryLock();
+            } catch (OverlappingFileLockException e) {
+                held = null; // this process holds it already
+            }
+            if (held == null) throw new IOException("another index writer has " + dir + " open");
+            Commit committed = Commit.read(dir);
+            if (committed == null) committed = Commit.empty();
+            for (SegmentInfo info : committed.segments()) segments.add(new Segment(info, SegmentReader.open(dir, info)));
+            // Number new segments past any file on disk, so a crashed writer's leftovers can never be mistaken for them.
+            int next = committed.nextSegment();
+            try (DirectoryStream<Path> files = Files.newDirectoryStream(dir)) {
+                for (Path file : files) {
+                    Matcher own = OWN_FILE.matcher(file.getFileName().toString());
+                    if (own.matches() && own.group(1) != null) next = Math.max(next, Integer.parseInt(own.group(1)) + 1);
+                }
+            }
+            IndexWriter writer = new IndexWriter(dir, analyzer, config, lock, committed, segments, next);
+            writer.sweep();
+            return writer;
+        } catch (IOException | RuntimeException e) {
+            for (Segment segment : segments) closeQuietly(segment, e);
+            lock.close();
+            throw e;
+        }
+    }
+
+    /** Adds a document. Readers see it once a commit after this returns. */
+    public synchronized void add(Document document) throws IOException {
+        ensureOpen();
+        if (docCount() >= MAX_DOCS) throw new IllegalStateException("the index already holds " + MAX_DOCS + " documents");
+        buffer.add(document);
+        changed = true;
+        if (buffer.tokenCount() >= config.flushTokens()) flush();
+    }
+
+    /**
+     * Makes everything done since the last commit permanent and visible to readers that open the index from now on.
+     * When this returns, it's on disk.
+     */
+    public synchronized void commit() throws IOException {
+        ensureOpen();
+        flush();
+        if (!changed) return;
+        Commit next = new Commit(committed.generation() + 1, nextSegment, segments.stream().map(s -> s.info).toList());
+        next.write(dir);
+        committed = next;
+        changed = false;
+        sweep();
+    }
+
+    /** How many segments the index has right now, counting ones written since the last commit. */
+    public synchronized int segmentCount() {
+        return segments.size();
+    }
+
+    /** Closes the writer without committing: anything done since the last commit is dropped. */
+    @Override
+    public synchronized void close() throws IOException {
+        if (closed) return;
+        closed = true;
+        IOException failure = new IOException("closing the index writer failed");
+        for (Segment segment : segments) closeQuietly(segment, failure);
+        segments.clear();
+        buffer = null;
+        try {
+            sweep();
+        } catch (IOException e) {
+            failure.addSuppressed(e);
+        }
+        try {
+            lock.close();
+        } catch (IOException e) {
+            failure.addSuppressed(e);
+        }
+        if (failure.getSuppressed().length > 0) throw failure;
+    }
+
+    private void ensureOpen() {
+        if (closed) throw new IllegalStateException("the index writer is closed");
+    }
+
+    private int docCount() {
+        int docs = buffer.docCount();
+        for (Segment segment : segments) docs += segment.info.maxDoc();
+        return docs;
+    }
+
+    /** Writes the documents in memory out as a new segment. */
+    private void flush() throws IOException {
+        if (buffer.docCount() == 0) return;
+        String name = "seg" + nextSegment++;
+        SegmentInfo info = SegmentWriter.write(dir, name, List.of(new MemorySource(buffer)),
+                Collections.singletonList(null), () -> false);
+        if (info != null) segments.add(new Segment(info, SegmentReader.open(dir, info)));
+        buffer = new MemoryIndex(analyzer);
+    }
+
+    /**
+     * Deletes the writer's own files that neither the last commit nor the writer's current segments use: leftovers
+     * of a crash, segments flushed but never committed, and segments merged away. A file that can't be deleted yet
+     * (Windows won't delete a file another program has open) is tried again at the next sweep.
+     */
+    private void sweep() throws IOException {
+        Set<String> keep = committed.files();
+        for (Segment segment : segments) keep.addAll(segment.info.files());
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(dir)) {
+            for (Path file : files) {
+                String name = file.getFileName().toString();
+                if (!OWN_FILE.matcher(name).matches() || keep.contains(name)) continue;
+                try {
+                    Files.deleteIfExists(file);
+                } catch (IOException e) {
+                    // Still open somewhere; the next sweep tries again.
+                }
+            }
+        }
+    }
+
+    private static void closeQuietly(Segment segment, Exception failure) {
+        try {
+            segment.reader.close();
+        } catch (IOException e) {
+            failure.addSuppressed(e);
+        }
+    }
+}

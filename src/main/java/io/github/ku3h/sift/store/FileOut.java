@@ -31,6 +31,19 @@ public final class FileOut extends DataOut implements Closeable {
         this.channel = channel;
     }
 
+    private static final boolean WINDOWS = System.getProperty("os.name", "").startsWith("Windows");
+
+    /**
+     * Forces a directory's list of names to disk, so files just created or renamed in it survive a power cut. Does
+     * nothing on Windows, which can't open a directory to force it and journals renames on its own.
+     */
+    public static void syncDirectory(Path dir) throws IOException {
+        if (WINDOWS) return;
+        try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
+            channel.force(true);
+        }
+    }
+
     /** Creates a new file. It's an error if one with that name already exists: Sift never overwrites a file. */
     public static FileOut create(Path path) throws IOException {
         return new FileOut(path, FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE));
