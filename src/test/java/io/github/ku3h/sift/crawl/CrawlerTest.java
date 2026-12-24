@@ -310,6 +310,42 @@ class CrawlerTest {
     }
 
     @Test
+    void neverWandersToOtherPortsOnTheSameHost() throws Exception {
+        // A page could link to every port of its host, and each port is a server with its own robots.txt, which
+        // doesn't count towards the page limit: that would make the crawler scan the host's ports.
+        try (Site site = new Site(); Site other = new Site()) {
+            other.page("/", "<p>another server on the same machine</p>");
+            site.page("/", "<p>home</p><a href=\"" + other.url("/") + "\">other port</a><a href=\"http://127.0.0.1:1/\">port 1</a>"
+                    + "<a href=page>a page</a>");
+            site.page("/page", "<p>a page on the site</p>");
+            Crawler.Report report;
+            try (IndexWriter writer = writer()) {
+                report = new Crawler(config(site).withDelay(Duration.ZERO), writer, null).run();
+            }
+            assertEquals(List.of(), other.paths(), "nothing may be asked of another port");
+            assertEquals(List.of("/robots.txt", "/", "/page"), site.paths());
+            assertEquals(0, report.failed(), "port 1 was never tried");
+        }
+    }
+
+    @Test
+    void queuesNoMoreAddressesThanItWillEverAskFor() throws Exception {
+        // One page can hold a hundred thousand links; queueing them all could run a crawler out of memory.
+        try (Site site = new Site()) {
+            StringBuilder links = new StringBuilder("<p>hub</p>");
+            for (int i = 0; i < 5000; i++) links.append("<a href=p").append(i).append(">p</a>");
+            site.page("/", links.toString());
+            Crawler crawler;
+            try (IndexWriter writer = writer()) {
+                crawler = new Crawler(config(site).withDelay(Duration.ZERO).withMaxPages(3), writer, null);
+                crawler.run();
+            }
+            assertEquals(3, crawler.progress().fetched());
+            assertTrue(crawler.addressesQueued() <= 3, crawler.addressesQueued() + " addresses queued for 3 pages");
+        }
+    }
+
+    @Test
     void staysAwayWhenRobotsTxtCantBeRead() throws Exception {
         try (Site site = new Site()) {
             site.pages.put("/robots.txt", exchange -> send(exchange, 503, "text/plain", "busy"));

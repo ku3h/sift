@@ -157,7 +157,8 @@ public final class Crawler {
     private final Config config;
     private final IndexWriter writer;
     private final WarcWriter warc;
-    private final Set<String> scope = new HashSet<>();
+    private final Set<String> scope = new HashSet<>(); // the seeds' hosts, without www.
+    private final Set<String> scopePorts = new HashSet<>(); // host:port for seeds on a port that isn't the usual one
     private final NearDuplicates nearDuplicates = new NearDuplicates();
     private final ReentrantLock commitLock = new ReentrantLock(); // not synchronized: Java 21 would pin the virtual thread
 
@@ -186,7 +187,10 @@ public final class Crawler {
         this.config = config;
         this.writer = writer;
         this.warc = warc;
-        for (Url seed : config.seeds()) scope.add(withoutWww(seed.host()));
+        for (Url seed : config.seeds()) {
+            scope.add(withoutWww(seed.host()));
+            if (seed.port() >= 0) scopePorts.add(withoutWww(seed.host()) + ":" + seed.port());
+        }
     }
 
     /**
@@ -500,7 +504,9 @@ public final class Crawler {
 
     /** Queues an address if it's in scope and new. Runs holding the lock. */
     private void enqueue(Url url, int depth) {
-        if (url == null || !scope.contains(withoutWww(url.host())) || !seen.add(url.toString())) return;
+        // Never more addresses than it could still ask for: one page can hold a hundred thousand links. Blocked ones
+        // are taken back out of the count, since they never use up a request.
+        if (url == null || !inScope(url) || seen.size() - blocked.get() >= config.maxPages() || !seen.add(url.toString())) return;
         Host host = hosts.computeIfAbsent(url.origin(), origin -> new Host(Url.parse(origin + "/")));
         host.queue.add(new Item(url, depth, 0));
         if (!host.busy && !host.scheduled) enqueueHost(host);
@@ -510,6 +516,26 @@ public final class Crawler {
         host.scheduled = true;
         ready.add(host);
         changed.signalAll();
+    }
+
+    /**
+     * Whether an address is on one of the seeds' sites: the same host, give or take www., on the usual port or the
+     * seed's own. Each port is a server with its own robots.txt, so following links to any port would let a page
+     * make the crawler scan its host's ports.
+     */
+    private boolean inScope(Url url) {
+        String host = withoutWww(url.host());
+        return scope.contains(host) && (url.port() < 0 || scopePorts.contains(host + ":" + url.port()));
+    }
+
+    /** How many addresses it has queued so far, for the tests. */
+    int addressesQueued() {
+        lock.lock();
+        try {
+            return seen.size();
+        } finally {
+            lock.unlock();
+        }
     }
 
     private static String withoutWww(String host) {
