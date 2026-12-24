@@ -2,6 +2,7 @@ package io.github.ku3h.sift.index;
 
 import io.github.ku3h.sift.analysis.Analyzer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -13,8 +14,8 @@ import java.util.Set;
  *
  * <p>Each field gets an inverted index: every term points to the documents that contain it, in order, with the
  * positions where it occurs. The index also keeps each field's length in every document, how many documents
- * contain each term, and the documents themselves. Later this becomes the buffer that gets written to disk as a
- * segment.
+ * contain each term, and the documents themselves. An index writer gathers new documents in one, then writes it
+ * to disk as a segment.
  *
  * <p>Not safe to use from several threads at once.
  */
@@ -28,6 +29,7 @@ public final class MemoryIndex implements IndexReader {
     private final long[] totalLengths = new long[FIELDS.length];
     private final int[] docsWithField = new int[FIELDS.length];
     private final Map<String, Counter> docFreqs = new HashMap<>();
+    private long tokenCount;
 
     public MemoryIndex(Analyzer analyzer) {
         this.analyzer = analyzer;
@@ -51,6 +53,7 @@ public final class MemoryIndex implements IndexReader {
             });
             fieldLengths.get(field.ordinal()).add(length.value);
             totalLengths[field.ordinal()] += length.value;
+            tokenCount += length.value;
             if (length.value > 0) docsWithField[field.ordinal()]++;
         }
         for (String term : distinct) {
@@ -58,6 +61,16 @@ public final class MemoryIndex implements IndexReader {
         }
         documents.add(document);
         return doc;
+    }
+
+    /** How many terms have gone in, across all documents and fields: a measure of the memory the index uses. */
+    long tokenCount() {
+        return tokenCount;
+    }
+
+    /** The terms a field holds, in no particular order. */
+    Set<String> terms(Field field) {
+        return Collections.unmodifiableSet(fieldTerms.get(field.ordinal()).keySet());
     }
 
     /** How many different terms a field holds. */

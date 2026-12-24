@@ -28,4 +28,9 @@ final class IntArray {
     int size() {
         return size;
     }
+
+    /** Empties the list, keeping its memory. */
+    void clear() {
+        size = 0;
+    }
 }
