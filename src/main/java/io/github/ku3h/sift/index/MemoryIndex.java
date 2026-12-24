@@ -26,6 +26,7 @@ public final class MemoryIndex implements IndexReader {
     private final List<Map<String, PostingList>> fieldTerms = new ArrayList<>(FIELDS.length);
     private final List<IntArray> fieldLengths = new ArrayList<>(FIELDS.length);
     private final long[] totalLengths = new long[FIELDS.length];
+    private final int[] docsWithField = new int[FIELDS.length];
     private final Map<String, Counter> docFreqs = new HashMap<>();
 
     public MemoryIndex(Analyzer analyzer) {
@@ -50,6 +51,7 @@ public final class MemoryIndex implements IndexReader {
             });
             fieldLengths.get(field.ordinal()).add(length.value);
             totalLengths[field.ordinal()] += length.value;
+            if (length.value > 0) docsWithField[field.ordinal()]++;
         }
         for (String term : distinct) {
             docFreqs.computeIfAbsent(term, t -> new Counter()).value++;
@@ -71,6 +73,11 @@ public final class MemoryIndex implements IndexReader {
     @Override
     public long totalLength(Field field) {
         return totalLengths[field.ordinal()];
+    }
+
+    @Override
+    public int docsWithField(Field field) {
+        return docsWithField[field.ordinal()];
     }
 
     @Override

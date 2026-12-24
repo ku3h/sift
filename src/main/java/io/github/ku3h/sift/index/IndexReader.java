@@ -12,6 +12,9 @@ public interface IndexReader {
     /** How many terms a field holds across all documents, for the field's average length. */
     long totalLength(Field field);
 
+    /** How many documents have at least one term in the field. */
+    int docsWithField(Field field);
+
     /** How many terms one document's field holds. */
     int length(int doc, Field field);
 

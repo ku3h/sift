@@ -76,6 +76,13 @@ class MemoryIndexTest {
         assertEquals(1, index.docFreq("coffe"));
         assertEquals(0, index.docFreq("python"));
         assertEquals(5, index.termCount(Field.BODY), "java, search, engin, fast, coffe");
+
+        assertEquals(2, index.docsWithField(Field.TITLE));
+        index.add(new Document("u2", "", "no title here"));
+        assertEquals(2, index.docsWithField(Field.TITLE), "an empty title doesn't count");
+        assertEquals(3, index.docsWithField(Field.BODY));
+        index.add(new Document("u3", "The", "and"));
+        assertEquals(2, index.docsWithField(Field.TITLE), "nor does one of only stopwords");
     }
 
     @Test

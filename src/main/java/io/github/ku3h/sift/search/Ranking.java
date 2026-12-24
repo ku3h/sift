@@ -3,7 +3,12 @@ package io.github.ku3h.sift.search;
 import io.github.ku3h.sift.index.Field;
 import io.github.ku3h.sift.index.IndexReader;
 
-/** BM25F's math, tied to one index's numbers: how many documents it has and how long each field is on average. */
+/**
+ * BM25F's math, tied to one index's numbers: how many documents it has and how long each field is on average.
+ *
+ * <p>A field's average length counts only the documents that have the field, as Lucene does. Otherwise pages
+ * without a title would drag the average title down, and every real title would look long and score lower.
+ */
 final class Ranking {
     private final IndexReader index;
     private final Bm25 bm25;
@@ -14,8 +19,8 @@ final class Ranking {
         this.bm25 = bm25;
         Field[] fields = Field.values();
         averageLengths = new double[fields.length];
-        int docs = index.docCount();
         for (Field field : fields) {
+            int docs = index.docsWithField(field);
             averageLengths[field.ordinal()] = docs == 0 ? 0 : (double) index.totalLength(field) / docs;
         }
     }

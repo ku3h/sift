@@ -98,6 +98,19 @@ class RankingTest {
     }
 
     @Test
+    void averagesTitleLengthOnlyOverPagesWithATitle() {
+        index.add(new Document("u0", "Java", "Coffee"));
+        index.add(new Document("u1", "", "Java island"));
+        // Only document 0 has a title, so the average title is 1 term and its adjustment is 1. (Counting the
+        // missing title as 0 would halve the average and push document 0's score down.) Bodies average 1.5 terms,
+        // so document 1's adjustment is 0.25 + 0.75 * 2 / 1.5 = 1.25.
+        double idf = Math.log(1.2);
+        List<Hit> hits = search(term("java"), 10).hits();
+        assertHit(0, idf * 2 * 2.2 / (1.2 + 2), hits.get(0));
+        assertHit(1, idf * 0.8 * 2.2 / (1.2 + 0.8), hits.get(1));
+    }
+
+    @Test
     void breaksTiesByDocumentNumber() {
         index.add(new Document("u0", "Java", "Coffee from Indonesia"));
         index.add(new Document("u1", "Coffee", "Java is an island"));
