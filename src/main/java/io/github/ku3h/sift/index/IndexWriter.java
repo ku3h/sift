@@ -64,8 +64,12 @@ public final class IndexWriter implements Closeable {
     public static final int MAX_DOCS = PostingsWriter.MAX_DOC + 1;
 
     private static final String LOCK = "write.lock";
-    /** Files a writer makes, and so may delete. Anything else in the directory is left alone. */
-    private static final Pattern OWN_FILE = Pattern.compile("seg(\\d+)(?:\\.[a-z]+|_\\d+\\.del)|COMMIT\\.tmp");
+    /**
+     * The files a writer may delete: a segment's files, its deletes, and a commit left half written. Nothing else in
+     * the folder is ever touched, and the numbers are short enough to read as an int.
+     */
+    private static final Pattern OWN_FILE = Pattern.compile("seg(\\d{1,9})(?:\\.(?:"
+            + String.join("|", SegmentInfo.EXTENSIONS) + ")|_\\d{1,9}\\.del)|" + Pattern.quote(Commit.TEMP));
 
     private final Path dir;
     private final Analyzer analyzer;

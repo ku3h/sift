@@ -46,6 +46,28 @@ class IndexWriterTest {
     }
 
     @Test
+    void leavesEveryOtherFileInTheFolderAlone() throws IOException {
+        List<String> strangers = List.of("notes.txt", "seg1.txt", "seg2.pdf", "segment.post", "seg3_x.del", "COMMIT.bak",
+                "seg99999999999.post");
+        for (String name : strangers) Files.writeString(dir.resolve(name), name);
+        List<Document> pages = Corpus.pages(11, 300);
+        try (IndexWriter writer = writer()) {
+            for (Document page : pages) writer.add(page);
+            writer.commit();
+            writer.delete(pages.getFirst().url());
+            writer.commit();
+        }
+        try (IndexWriter writer = writer()) { // opening cleans up again
+            writer.commit();
+        }
+        for (String name : strangers) assertEquals(name, Files.readString(dir.resolve(name)), name + " was touched");
+        try (DiskIndex index = DiskIndex.open(dir)) {
+            assertEquals(pages.size() - 1, index.liveDocCount());
+            index.verify();
+        }
+    }
+
+    @Test
     void committedPagesCanBeSearched() throws IOException {
         List<Document> pages = Corpus.pages(10, 2000);
         try (IndexWriter writer = writer()) {
