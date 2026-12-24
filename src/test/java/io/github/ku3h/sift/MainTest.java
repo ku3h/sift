@@ -1,0 +1,136 @@
+package io.github.ku3h.sift;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.sun.net.httpserver.HttpServer;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+/** Runs the command line as a person would, against a small site served on this machine. */
+@Timeout(60)
+class MainTest {
+    @TempDir
+    Path dir;
+
+    private record Run(int status, String out, String err) {
+    }
+
+    private static Run run(String... args) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int status = Main.run(args, new PrintStream(out, true, UTF_8), new PrintStream(err, true, UTF_8));
+        return new Run(status, out.toString(UTF_8), err.toString(UTF_8));
+    }
+
+    private static boolean hasLine(String text, String regex) {
+        return text.lines().anyMatch(line -> line.matches(regex));
+    }
+
+    private static String withoutTimings(String text) {
+        return text.replaceAll("\\((\\d+ ms|[\\d.]+ s)\\)", "(time)");
+    }
+
+    @Test
+    void crawlsSearchesAndRebuildsFromTheWarcFile() throws IOException {
+        Map<String, String> pages = Map.of(
+                "/robots.txt", "User-agent: *\nDisallow: /drafts/\n",
+                "/", "<title>Kitchen</title><p>Recipes from a small kitchen.</p><a href=pie>pie</a> <a href=soup>soup</a> <a href=drafts/cake>cake</a>",
+                "/pie", "<title>Apple pie</title><p>Apples, butter, flour and a hot oven.</p>",
+                "/soup", "<title>Tomato soup</title><p>Tomatoes, onions, a few apples and a slow simmer.</p>");
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            String page = pages.get(path);
+            byte[] body = (page == null ? "not found" : page).getBytes(UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", path.endsWith(".txt") ? "text/plain" : "text/html");
+            exchange.sendResponseHeaders(page == null ? 404 : 200, body.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(body);
+            }
+        });
+        server.start();
+        try {
+            String site = "http://127.0.0.1:" + server.getAddress().getPort() + "/";
+            Path index = dir.resolve("index");
+            Path warc = dir.resolve("kitchen.warc.gz");
+
+            Run crawl = run("crawl", index.toString(), site, "--warc", warc.toString(), "--delay", "0.01");
+            assertEquals(0, crawl.status(), crawl.err());
+            assertTrue(crawl.err().startsWith("Crawling " + site + " into " + index + ", saving every response to " + warc), crawl.err());
+            assertTrue(hasLine(crawl.out(), "\\s+fetched\\s+3") && hasLine(crawl.out(), "\\s+indexed\\s+3"), crawl.out());
+            assertTrue(hasLine(crawl.out(), "\\s+blocked\\s+1 .*robots.txt"), crawl.out());
+
+            Run search = run("search", index.toString(), "apples");
+            assertEquals(0, search.status(), search.err());
+            assertTrue(search.out().startsWith("2 pages for \"apples\" ("), search.out());
+            assertTrue(search.out().contains("\n 1. Apple pie  (") && search.out().contains("\n    " + site + "pie\n"), search.out());
+            assertTrue(search.out().contains("\n 2. Tomato soup  ("), search.out());
+            assertTrue(run("search", index.toString(), "title:apples").out().startsWith("1 page for \"title:apples\" ("));
+            assertTrue(run("search", index.toString(), "\"apple pie\" OR soup").out().startsWith("3 pages for \"apple pie\" OR soup ("), "the pie and soup pages, and the home page, which links to the soup");
+
+            Path again = dir.resolve("again");
+            Run reindex = run("reindex", again.toString(), warc.toString());
+            assertEquals(0, reindex.status(), reindex.err());
+            assertTrue(hasLine(reindex.out(), "\\s+indexed\\s+3"), reindex.out());
+            assertEquals(withoutTimings(search.out()), withoutTimings(run("search", again.toString(), "apples").out()),
+                    "the index rebuilt from the WARC file answers the same");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void explainsWhatWentWrong() throws IOException {
+        Run nothing = run();
+        assertEquals(2, nothing.status());
+        assertTrue(nothing.err().startsWith("Usage:"));
+        Run help = run("--help");
+        assertEquals(0, help.status());
+        assertTrue(help.out().startsWith("Usage:"));
+
+        Run unknown = run("index", "x");
+        assertEquals(2, unknown.status());
+        assertTrue(unknown.err().startsWith("sift: there's no command called index\n"), unknown.err());
+        String seed = "http://example.com/";
+        String folder = dir.resolve("never").toString();
+        assertTrue(run("crawl", folder).err().startsWith("sift: crawl needs an index folder and at least one address"));
+        assertTrue(run("crawl", folder, "ftp://example.com/").err().contains("ftp://example.com/ isn't a web address"));
+        assertTrue(run("crawl", folder, seed, "--max-pages", "lots").err().contains("--max-pages must be a whole number, not lots"));
+        assertTrue(run("crawl", folder, seed, "--max-pages", "0").err().contains("limits must be positive"));
+        assertTrue(run("crawl", folder, seed, "--delay", "-1").err().contains("--delay must be between 0 and 3600 seconds"));
+        assertTrue(run("crawl", folder, seed, "--colour", "red").err().contains("there's no option --colour here"));
+        assertTrue(run("search", folder, "q", "--limit").err().contains("--limit needs a value"));
+        assertFalse(Files.exists(dir.resolve("never")), "a command with a mistake does nothing");
+
+        Run missing = run("search", folder, "anything");
+        assertEquals(1, missing.status());
+        assertEquals("sift: there's no index at " + folder + "\n", missing.err());
+        assertEquals("sift: there's no index at " + dir + "\n", run("search", dir.toString(), "anything").err(),
+                "a folder that holds no index");
+        Run noWarc = run("reindex", dir.resolve("index").toString(), dir.resolve("missing.warc.gz").toString());
+        assertEquals(1, noWarc.status());
+        assertEquals("sift: there's no file at " + dir.resolve("missing.warc.gz") + "\n", noWarc.err());
+        assertFalse(Files.exists(dir.resolve("index")), "no index made for nothing");
+    }
+
+    @Test
+    void saysHowLongThingsTook() {
+        assertEquals("840 ms", Main.time(Duration.ofMillis(840)));
+        assertEquals("4.2 s", Main.time(Duration.ofMillis(4210)));
+        assertEquals("3 min 5 s", Main.time(Duration.ofSeconds(185)));
+    }
+}

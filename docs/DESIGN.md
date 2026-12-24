@@ -112,14 +112,52 @@ garbage collector ran. Memory maps can come back if Sift moves to Java 22, whose
 
 ### 4. Crawler
 
-- **Virtual threads** (Java 21): thousands of downloads in flight without a thread pool to size.
-- **Polite.** Reads and obeys `robots.txt` (RFC 9309), sends one request at a time to each host with a pause in
-  between, says who it is in its User-Agent, and stays inside the sites it was given.
-- **Duplicates.** URLs are normalized before they're compared, and pages whose text is a near copy of one already
-  seen (SimHash) are skipped.
-- **HTML.** A small hand-written reader takes the title, the visible text and the links, and skips scripts and
-  styles.
-- Fetched pages are saved, so the index can be rebuilt without crawling again.
+The crawler starts from a few addresses and follows links, staying on their hosts (with or without `www.`), up to
+a thousand pages and ten links deep unless told otherwise. Each fetch runs on its own virtual thread (Java 21), so
+many sites can be crawled at once without a thread pool to size, and a scheduler hands out requests as sites
+become free.
+
+- **Polite.** Before anything else on a site (a scheme, host and port), it reads `robots.txt` and obeys it, as
+  RFC 9309 says: the rules for `siftbot`, or else the ones for `*`; the longest matching rule wins, and `Allow`
+  wins a tie; `*` and `$` work in patterns; up to five redirects are followed. A missing `robots.txt` (a 4xx)
+  means no rules, and one that can't be read (a 5xx, a 429, no answer) means stay away. Each site gets one request
+  at a time with a pause in between: a second, or the site's `Crawl-delay` if that's longer, up to five minutes. A
+  429 or 503 makes it back off for as long as `Retry-After` asks, between a second and two minutes, and try the
+  page again, twice at most. Its User-Agent says who it is and links here.
+- **Fetching.** The JDK's `HttpClient`, with redirects left to the crawler, so each new address is checked
+  against `robots.txt` and the crawl's scope like any other link. Every fetch has a deadline for the whole
+  exchange, body included, so a server that sends a byte a minute can't hold it up, and a size limit (5 MiB): a
+  longer page is cut there and marked as cut. Gzip is accepted, and decompressing stops at 16 MB, so a small zip
+  bomb can't fill the memory. The character set is found the way browsers find it: a byte order mark, then the
+  `Content-Type` header, then a `<meta charset>` in the first 1,024 bytes, then UTF-8, with Latin-1 labels read as
+  windows-1252.
+- **Addresses.** Parsed and resolved as RFC 3986 says (all the examples in its section 5.4 are tests), then put in
+  one form: lower-case scheme and host, international domain names in ASCII, no default port, no `.` or `..`
+  segments, percent escapes made consistent, no fragment, and no tracking parameters (`utm_*`, `fbclid`, `gclid`,
+  `msclkid`). A page linked ten different ways is fetched once.
+- **HTML.** A forgiving reader, written by hand, takes the title, the visible text and the links. It skips
+  scripts, styles, templates, SVG and the other parts a reader never sees, decodes character references (keeping
+  the windows-1252 quirks browsers keep), follows `<base href>`, and respects `rel=nofollow` and
+  `<meta name=robots>`. A test feeds it pages built to be slow, such as 200,000 `<title>` tags that never close,
+  and it has to get through them in seconds.
+- **Near-duplicates.** Each page's text gets a 64-bit SimHash (Charikar, 2002) of its three-word shingles. Pages
+  within 3 bits of each other count as copies, the threshold a Google study of 8 billion web pages settled on
+  (Manku, Jain and Das Sarma, 2007), and only the first is indexed. To find a match without comparing every pair,
+  fingerprints are filed under each of their four 16-bit blocks: two fingerprints within 3 bits must agree exactly
+  on at least one block. In the tests, a one-word edit to a long page stays within 3 bits at least 90 times in
+  100, and unrelated pages are always more than 12 bits apart.
+- **Saved pages.** Every response goes into a WARC file (ISO 28500, the format of web archives), each record
+  compressed on its own, so a crash can damage only the record being written, and the reader stops cleanly there.
+  The WARC file is forced to disk before each index commit, so the index never holds a page the archive could
+  lose. `sift reindex` builds an index from WARC files without fetching anything, and a test checks it ends up
+  with exactly the pages the crawl indexed.
+- **Stopping.** Ctrl+C stops a crawl: requests already out finish, and their pages are indexed and committed. If
+  the index or the WARC file fails, the crawl stops at once, since nothing more could be saved.
+
+The tests crawl small sites served on the test machine by the JDK's own HTTP server; none of them touch the real
+web. The server notes when each request arrives and when it starts answering, so "one request at a time, with a
+pause" is measured, not assumed. Breaking the crawler on purpose (ignoring `robots.txt`, dropping the pause,
+letting two requests to one site overlap, or turning off the near-duplicate check) makes them fail.
 
 ### 5. Server
 
@@ -145,6 +183,6 @@ Porter's stemmer vocabulary (350 KB).
 - [x] Analyzer: words, folding, stopwords, Porter stemmer.
 - [x] Index in memory, BM25F, boolean and phrase queries, query parser.
 - [x] Segments on disk: compression, commits, deletes, merging, the crash test.
-- [ ] Crawler.
+- [x] Crawler: robots.txt, one request at a time per site, near-duplicates, WARC files, and a command line.
 - [ ] Server and search page, snippets, WAND.
 - [ ] Evaluation and benchmarks, then a README with real numbers.
