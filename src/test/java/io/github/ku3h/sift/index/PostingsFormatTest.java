@@ -84,7 +84,7 @@ class PostingsFormatTest {
     }
 
     private SegmentPostings open(int term, DocBits deleted) throws IOException {
-        return new SegmentPostings(postingsFile, positionsFile, metas.get(term), deleted);
+        return new SegmentPostings(postingsFile, positionsFile, metas.get(term), deleted, PostingsWriter.MAX_DOC + 1);
     }
 
     private static void assertDoc(Expected term, int i, Postings postings) {
@@ -205,5 +205,69 @@ class PostingsFormatTest {
         assertThrows(IllegalStateException.class, () -> writer.addPosition(8), "only two positions");
         assertThrows(IllegalArgumentException.class, () -> writer.startDoc(5, 1), "documents increase");
         assertThrows(IllegalArgumentException.class, () -> writer.startDoc(PostingsWriter.MAX_DOC + 1, 1));
+    }
+
+    /** Variable-length ints, as the postings writer writes them. */
+    private static byte[] vints(long... values) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        for (long value : values) {
+            while ((value & ~0x7FL) != 0) {
+                out.write((int) (value & 0x7F) | 0x80);
+                value >>>= 7;
+            }
+            out.write((int) value);
+        }
+        return out.toByteArray();
+    }
+
+    /** Postings written by hand, for numbers the writer would never write: what a damaged file can hold. */
+    private SegmentPostings handWritten(byte[] docs, byte[] positions, int docCount, int maxDoc) throws IOException {
+        Path postingsPath = dir.resolve("bad-p" + docs.length + "-" + positions.length + "-" + docCount);
+        Path positionsPath = dir.resolve("bad-q" + docs.length + "-" + positions.length + "-" + docCount);
+        java.nio.file.Files.write(postingsPath, docs);
+        java.nio.file.Files.write(positionsPath, positions);
+        IndexFile badPostings = IndexFile.open(postingsPath);
+        IndexFile badPositions = IndexFile.open(positionsPath);
+        opened.add(badPostings);
+        opened.add(badPositions);
+        return new SegmentPostings(badPostings, badPositions, new TermMeta(docCount, 0, 0), null, maxDoc);
+    }
+
+    private final List<IndexFile> opened = new ArrayList<>();
+
+    @AfterEach
+    void closeHandWritten() throws IOException {
+        for (IndexFile file : opened) file.close();
+    }
+
+    private static void assertDamaged(org.junit.jupiter.api.function.Executable read, String what) {
+        java.io.UncheckedIOException e = assertThrows(java.io.UncheckedIOException.class, read, what);
+        assertEquals(io.github.ku3h.sift.store.CorruptIndexException.class, e.getCause().getClass(), what);
+    }
+
+    @Test
+    void reportsDamagedNumbersInsteadOfUsingThem() throws IOException {
+        // document 5000 in a segment of 10: past the end, which once crashed the deletes lookup
+        assertDamaged(handWritten(vints(5000 << 1 | 1), new byte[0], 1, 10)::nextDoc, "a document past the end");
+        // documents 3 then 3 again: a gap of 0 after the first
+        SegmentPostings repeated = handWritten(vints(3 << 1 | 1, 1), new byte[0], 2, 10);
+        assertEquals(3, repeated.nextDoc());
+        assertDamaged(repeated::nextDoc, "the same document twice");
+        // a frequency of 1 written in full, which the writer folds into the gap
+        assertDamaged(handWritten(vints(2 << 1, 1), new byte[0], 1, 10)::nextDoc, "a frequency of 1 in full");
+        // two billion positions in a file of four bytes: must be refused before an 8 GB array is made
+        SegmentPostings huge = handWritten(vints(2 << 1, Integer.MAX_VALUE), vints(1, 2, 3, 4), 1, 10);
+        assertEquals(2, huge.nextDoc());
+        assertEquals(Integer.MAX_VALUE, huge.freq());
+        assertDamaged(() -> huge.position(0), "more positions than the file holds");
+        // positions 5 then 5 again
+        SegmentPostings positions = handWritten(vints(2 << 1, 2), vints(5, 0), 1, 10);
+        positions.nextDoc();
+        assertDamaged(() -> positions.position(1), "positions out of order");
+        // a skip entry that says the block ends at document 50 of 10, read when jumping towards document 100
+        int skipped = PostingsWriter.SKIP_INTERVAL + 1;
+        java.nio.ByteBuffer skip = java.nio.ByteBuffer.allocate(PostingsWriter.SKIP_ENTRY_BYTES).putInt(50).putLong(0).putLong(0);
+        SegmentPostings jump = handWritten(skip.array(), new byte[0], skipped, 10);
+        assertDamaged(() -> jump.advance(100), "a skip entry past the end");
     }
 }

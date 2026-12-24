@@ -4,8 +4,11 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.ku3h.sift.store.CorruptIndexException;
+import io.github.ku3h.sift.store.FileOut;
+import io.github.ku3h.sift.store.IndexFile;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -152,6 +155,28 @@ class SegmentTest {
             assertEquals(big, segment.document(1).body());
             assertEquals("tiny again", segment.document(2).body());
             assertEquals(40_000, segment.length(1, Field.BODY));
+        }
+    }
+
+    @Test
+    void refusesABlockThatClaimsToInflateFurtherThanDeflateCan() throws IOException {
+        Path path = dir.resolve("damaged.store");
+        try (FileOut out = FileOut.create(path)) {
+            out.writeBytes(new byte[10]); // stands in for a compressed block of ten bytes
+            long indexStart = out.position();
+            out.writeVInt(1); // one document
+            out.writeVInt(1); // in one block
+            out.writeVInt(0); // that starts at document 0
+            out.writeVLong(0); // at the start of the file
+            out.writeVInt(2_000_000_000); // and inflates to two billion bytes, which no ten bytes can
+            out.writeVInt(10);
+            out.writeLong(indexStart);
+            out.finish();
+        }
+        try (IndexFile file = IndexFile.open(path)) {
+            CorruptIndexException e = assertThrows(CorruptIndexException.class, () -> StoredFields.open(file),
+                    "refused on open, before a 2 GB array is made for it");
+            assertTrue(e.getMessage().startsWith("block 0 is out of place"), e.getMessage());
         }
     }
 }

@@ -49,7 +49,9 @@ final class StoredFields {
             rawSizes[i] = in.readVInt();
             compressedSizes[i] = in.readVInt();
             boolean inOrder = i == 0 ? firstDocs[0] == 0 : firstDocs[i] > firstDocs[i - 1];
-            if (!inOrder || firstDocs[i] >= docCount || starts[i] + compressedSizes[i] > indexStart) {
+            // Deflate can't make data more than 1,032 times bigger: a raw size past that is damage, not an array to make.
+            boolean inflatable = rawSizes[i] <= compressedSizes[i] * 1032L + 64;
+            if (!inOrder || !inflatable || firstDocs[i] >= docCount || starts[i] + compressedSizes[i] > indexStart) {
                 throw new CorruptIndexException("block " + i + " is out of place", file);
             }
         }

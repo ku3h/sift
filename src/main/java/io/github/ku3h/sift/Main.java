@@ -17,9 +17,11 @@ import io.github.ku3h.sift.search.Searcher;
 import io.github.ku3h.sift.search.Snippet;
 import io.github.ku3h.sift.search.Snippets;
 import io.github.ku3h.sift.server.SearchServer;
+import io.github.ku3h.sift.store.CorruptIndexException;
 import java.io.Console;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.io.UncheckedIOException;
 import java.net.BindException;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
@@ -99,8 +101,15 @@ public final class Main {
             err.println();
             err.print(USAGE);
             return 2;
+        } catch (CorruptIndexException e) {
+            err.println("sift: the index is damaged: " + e.getMessage());
+            return 1;
         } catch (IOException e) {
             err.println("sift: " + e.getMessage());
+            return 1;
+        } catch (UncheckedIOException e) { // what reads that can't throw IOException throw instead
+            IOException cause = e.getCause();
+            err.println(cause instanceof CorruptIndexException ? "sift: the index is damaged: " + cause.getMessage() : "sift: " + cause.getMessage());
             return 1;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

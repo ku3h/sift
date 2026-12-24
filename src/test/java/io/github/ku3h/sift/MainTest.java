@@ -137,6 +137,25 @@ class MainTest {
     }
 
     @Test
+    void saysSoWhenTheIndexIsDamaged() throws IOException {
+        Path index = dir.resolve("index");
+        String words = "apple pie tart oven flour butter golden crumble baking sugar salt water bread dough crust cream";
+        try (IndexWriter writer = IndexWriter.open(index, Analyzer.english())) {
+            for (int i = 0; i < 300; i++) writer.update(new Document("https://example.com/" + i, "Page " + i, words + " " + i));
+            writer.commit();
+        }
+        // The middle of the postings file overwritten: the header and footer still look right, so it opens.
+        Path postings = index.resolve("seg0.post");
+        byte[] bytes = Files.readAllBytes(postings);
+        java.util.Arrays.fill(bytes, bytes.length / 3, 2 * bytes.length / 3, (byte) 0xFF);
+        Files.write(postings, bytes);
+        Run run = run("search", index.toString(), String.join(" OR ", words.split(" ")));
+        assertEquals(1, run.status(), run.err());
+        assertTrue(run.err().startsWith("sift: the index is damaged: "), run.err());
+        assertEquals(1, run.err().lines().count(), "one line, not a stack trace: " + run.err());
+    }
+
+    @Test
     void wrapsSnippetsAndMarksTheirWords() {
         Snippet snippet = new Snippet("one two three four five six", List.of(new Snippet.Highlight(4, 7), new Snippet.Highlight(14, 18)));
         assertEquals("one two\nthree four\nfive six", Main.wrap(snippet, 10, false));

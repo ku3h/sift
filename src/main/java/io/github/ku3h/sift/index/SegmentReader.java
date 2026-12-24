@@ -198,7 +198,7 @@ final class SegmentReader implements IndexReader, SegmentSource, Closeable {
         TermMeta meta = entry == null ? null : entry.fields()[field.ordinal()];
         if (meta == null) return null;
         try {
-            return new SegmentPostings(postingsFile, positionsFile, meta, deleted);
+            return new SegmentPostings(postingsFile, positionsFile, meta, deleted, info.maxDoc());
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -243,7 +243,7 @@ final class SegmentReader implements IndexReader, SegmentSource, Closeable {
             @Override
             public Postings postings(Field field) throws IOException {
                 TermMeta meta = entry.fields()[field.ordinal()];
-                return meta == null ? null : new SegmentPostings(postingsFile, positionsFile, meta, null);
+                return meta == null ? null : new SegmentPostings(postingsFile, positionsFile, meta, null, info.maxDoc());
             }
         };
     }
