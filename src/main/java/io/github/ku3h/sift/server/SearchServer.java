@@ -21,12 +21,14 @@ import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -191,7 +193,7 @@ public final class SearchServer implements AutoCloseable {
                 send(exchange, 405, "text/plain; charset=utf-8", "Only GET and HEAD work here.\n", false);
                 return;
             }
-            String path = exchange.getRequestURI().getRawPath();
+            String path = Objects.requireNonNullElse(exchange.getRequestURI().getRawPath(), ""); // none in mailto:x
             String rawQuery = exchange.getRequestURI().getRawQuery();
             try {
                 switch (path) {
@@ -328,6 +330,7 @@ public final class SearchServer implements AutoCloseable {
         Map<String, String> parameters = new HashMap<>();
         if (rawQuery == null) return parameters;
         if (rawQuery.length() > MAX_ADDRESS) throw new BadRequest("the address is too long");
+        rawQuery = unescapedBytesAsUtf8(rawQuery);
         try {
             for (String pair : rawQuery.split("&")) {
                 if (pair.isEmpty()) continue;
@@ -342,10 +345,28 @@ public final class SearchServer implements AutoCloseable {
         return parameters;
     }
 
+    /**
+     * Letters a client sent without escaping them, like curl does with {@code q=café}. The JDK's server reads each
+     * byte of the address as one character, so the two bytes of "é" arrive as "Ã©"; read together they're UTF-8.
+     */
+    private static String unescapedBytesAsUtf8(String rawQuery) {
+        boolean raw = false;
+        for (int i = 0; i < rawQuery.length(); i++) {
+            char c = rawQuery.charAt(i);
+            if (c > 0xFF) return rawQuery; // not bytes read one by one after all: leave it
+            raw |= c >= 0x80;
+        }
+        return raw ? new String(rawQuery.getBytes(StandardCharsets.ISO_8859_1), UTF_8) : rawQuery;
+    }
+
     private static int number(Map<String, String> parameters, String name, int fallback, int min, int max) throws BadRequest {
         String value = parameters.get(name);
         if (value == null) return fallback;
         try {
+            // Plain digits only: parseInt would also take "+5", and digits from other scripts like "٣".
+            if (value.isEmpty() || value.length() > 9 || !value.chars().allMatch(c -> c >= '0' && c <= '9')) {
+                throw new NumberFormatException(value);
+            }
             int number = Integer.parseInt(value);
             if (number >= min && number <= max) return number;
         } catch (NumberFormatException e) {

@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.ku3h.sift.Fuzz;
 import io.github.ku3h.sift.analysis.Analyzer;
 import io.github.ku3h.sift.index.DiskIndex;
 import io.github.ku3h.sift.index.Document;
@@ -266,11 +267,183 @@ class SearchServerTest {
 
     /** Sends a request line as it is, which java.net.URI would refuse to build, and returns the status code. */
     private static int rawStatus(SearchServer server, String target) throws IOException {
+        String reply = raw(server, "GET " + target + " HTTP/1.1");
+        return Integer.parseInt(reply.split(" ", 3)[1]);
+    }
+
+    /** Sends a request line and its bytes as they are, and returns the whole reply, or "" if the server hung up. */
+    private static String raw(SearchServer server, String requestLine) throws IOException {
         try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), server.address().getPort())) {
-            socket.getOutputStream().write(("GET " + target + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            socket.setSoTimeout(10_000);
+            socket.getOutputStream().write((requestLine + "\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                     .getBytes(StandardCharsets.ISO_8859_1));
-            String reply = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
-            return Integer.parseInt(reply.split(" ", 3)[1]);
+            return new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+        }
+    }
+
+    private static final List<String> QUERY_PIECES = List.of("apple", "apples", "pie", "soup", "flour", "OR", "-", "%22",
+            "+", "%20", "%2B", "%26", "%3D", "%23", "%25", "%2525", "%3F", "title%3A", "%FF", "%ED%A0%80", "%00", "%C0%AF",
+            "%C3", "%C3%A9", "%E2%80%AE", "%F0%9F%98%80", "%E5%AF%BF", "%0D%0A", "%3Cscript%3E", "%3C%2Fstyle%3E",
+            "%22%3E%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E", "%27", "javascript%3Aalert(1)", "%3C!--", "%5C", "%2F", "q%3D",
+            "&q=other", "&limit=", "&offset=", "&", "&&", "=", "==", "5", "50", "0", "1001", "-1", "%31", "%D9%A3", "1e3",
+            "99999999999", "&pad=x");
+
+    private static final List<String> PATHS = List.of("/", "/search", "/?q=", "/search?q=", "/search?limit=3&q=",
+            "/?offset=990&q=", "/search/?q=", "//search?q=", "/Search?q=", "/search;x?q=", "/%73earch?q=", "/./search?q=",
+            "/favicon.ico?q=", "/?&&q=");
+
+    @Test
+    void survivesRandomAndHostileAddresses() throws Exception {
+        index(PAGES);
+        Fuzz fuzz = new Fuzz(21);
+        try (SearchServer server = start()) {
+            for (int round = 0; round < Math.max(50, Fuzz.ROUNDS / 4); round++) {
+                String target = fuzz.pick(PATHS) + escaped(fuzz.glue(QUERY_PIECES, 8));
+                if (!isWellFormed(target)) { // a stray %: Java's client won't send it, so send it by hand
+                    int status = rawStatus(server, target);
+                    assertTrue(status == 400 || status == 404, status + " for " + target);
+                    continue;
+                }
+                HttpResponse<String> response = fuzz.nextInt(10) == 0 ? send(server, "HEAD", target) : get(server, target);
+                int status = response.statusCode();
+                assertTrue(status == 200 || status == 400 || status == 404, status + " for " + target + ": " + response.body());
+                String type = response.headers().firstValue("Content-Type").orElse("");
+                if (response.body().isEmpty()) continue;
+                if (type.startsWith("application/json")) {
+                    Map<String, Object> answer = JsonReader.object(response.body());
+                    if (status == 400) {
+                        assertTrue(answer.get("error") instanceof String, target);
+                        continue;
+                    }
+                    assertFalse(Fuzz.hasLoneSurrogate((String) answer.get("query")), target);
+                    for (Map<String, Object> result : results(answer)) {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> snippet = (Map<String, Object>) result.get("snippet");
+                        int length = ((String) snippet.get("text")).length();
+                        for (Object mark : (List<?>) snippet.get("highlights")) {
+                            List<?> span = (List<?>) mark;
+                            double start = (Double) span.get(0);
+                            double end = (Double) span.get(1);
+                            assertTrue(start >= 0 && start < end && end <= length, "a mark outside its snippet for " + target);
+                        }
+                    }
+                } else if (response.headers().firstValue("Content-Security-Policy").isPresent()) {
+                    assertSafePage(response.body(), target); // not the JDK's own 404 page for an address like //search
+                }
+            }
+            assertEquals(200, get(server, "/search?q=apples").statusCode(), "still answering afterwards");
+        }
+    }
+
+    private static final Pattern TAG = Pattern.compile("</?([a-z][a-z0-9]*)((?:\\s+[a-z-]+(?:=\"[^\"<>]*\")?)*)\\s*/?>");
+    private static final Pattern ATTRIBUTE = Pattern.compile("\\s+([a-z-]+)(?:=\"([^\"]*)\")?");
+    private static final List<String> TAGS = List.of("html", "head", "meta", "title", "link", "style", "body", "header",
+            "main", "form", "a", "label", "input", "button", "p", "ol", "li", "h2", "nav", "span", "mark", "strong");
+
+    /**
+     * Each {@code <} on the page starts a well-formed tag of a kind the page uses, with no event handler, no inline
+     * style or script, and links only to this site or to web addresses. Whatever was typed can't add a tag or an
+     * attribute without breaking one of these.
+     */
+    private static void assertSafePage(String page, String context) {
+        int at = page.indexOf('<');
+        while (at >= 0) {
+            if (!page.startsWith("<!doctype html>", at)) {
+                Matcher tag = TAG.matcher(page).region(at, page.length());
+                String near = page.substring(at, Math.min(page.length(), at + 100));
+                assertTrue(tag.lookingAt(), "a broken tag, " + near + ", for " + context);
+                assertTrue(TAGS.contains(tag.group(1)), "a <" + tag.group(1) + "> for " + context);
+                Matcher attribute = ATTRIBUTE.matcher(tag.group(2));
+                while (attribute.find()) {
+                    String name = attribute.group(1);
+                    String value = attribute.group(2) == null ? "" : attribute.group(2);
+                    assertFalse(name.startsWith("on") || name.equals("style") || name.equals("srcdoc"), name + " in " + near + " for " + context);
+                    if (name.equals("href") || name.equals("action") || name.equals("src")) {
+                        boolean local = value.startsWith("/") && !value.startsWith("//");
+                        assertTrue(local || value.startsWith("https://") || value.startsWith("http://") || value.equals("data:,"),
+                                "a link to " + value + " for " + context);
+                    }
+                }
+            }
+            at = page.indexOf('<', at + 1);
+        }
+    }
+
+    /**
+     * Escapes what a browser escapes before it sends an address: everything but the characters an address may hold
+     * (the % of escapes already made stays). Half of a surrogate pair goes as the three bytes UTF-8 would give it if
+     * it could, which a careless client might send.
+     */
+    private static String escaped(String text) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < 0x7f && (Character.isLetterOrDigit(c) || "-._~!$&'()*+,;=:@/?%".indexOf(c) >= 0)) {
+                out.append(c);
+                continue;
+            }
+            byte[] bytes;
+            if (Character.isHighSurrogate(c) && i + 1 < text.length() && Character.isLowSurrogate(text.charAt(i + 1))) {
+                bytes = text.substring(i, i + 2).getBytes(UTF_8);
+                i++;
+            } else if (Character.isSurrogate(c)) {
+                bytes = new byte[] {(byte) (0xE0 | c >> 12), (byte) (0x80 | (c >> 6 & 0x3F)), (byte) (0x80 | (c & 0x3F))};
+            } else {
+                bytes = String.valueOf(c).getBytes(UTF_8);
+            }
+            for (byte b : bytes) out.append('%').append(String.format("%02X", b & 0xFF));
+        }
+        return out.toString();
+    }
+
+    private static boolean isWellFormed(String target) {
+        try {
+            URI.create(target);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    @Test
+    void neverFailsOnOddRequestLines() throws Exception {
+        index(PAGES);
+        try (SearchServer server = start()) {
+            for (String line : List.of("GET mailto:someone HTTP/1.1", "GET * HTTP/1.1", "GET ?q=apples HTTP/1.1",
+                    "GET search?q=apples HTTP/1.1", "GET //evil.example/search?q=apples HTTP/1.1",
+                    "GET http://evil.example/search?q=apples HTTP/1.1", "GET urn:x:y HTTP/1.1", "GET /search?q=%u0041 HTTP/1.1",
+                    "GET /search?q=% HTTP/1.1", "GET /search?q=%%41 HTTP/1.1", "HEAD mailto:x HTTP/1.1")) {
+                String reply = raw(server, line);
+                if (reply.isEmpty()) continue; // the JDK's server may just hang up on a line it can't read
+                int status = Integer.parseInt(reply.split(" ", 3)[1]);
+                assertTrue(status < 500, status + " for " + line + ":\n" + reply);
+            }
+            assertEquals(200, get(server, "/search?q=apples").statusCode(), "still answering afterwards");
+        }
+    }
+
+    @Test
+    void readsLettersSentWithoutEscapes() throws Exception {
+        // curl and other tools send what they're given, so "café" can arrive as raw UTF-8 bytes, not %C3%A9.
+        index(List.of(new Document("https://example.com/cafe", "Café", "A small café on the corner.")));
+        try (SearchServer server = start()) {
+            String reply = raw(server, "GET /search?q=caf\u00C3\u00A9 HTTP/1.1");
+            String body = new String(reply.substring(reply.indexOf("\r\n\r\n") + 4).getBytes(StandardCharsets.ISO_8859_1), UTF_8);
+            Map<String, Object> answer = JsonReader.object(body);
+            assertEquals("café", answer.get("query"));
+            assertEquals(1.0, answer.get("total"));
+        }
+    }
+
+    @Test
+    void takesOnlyPlainNumbersForLimitAndOffset() throws Exception {
+        index(PAGES);
+        try (SearchServer server = start()) {
+            for (String odd : List.of("%2B5", "%D9%A3", "1e3", "0x10", "5.0", "%205", "05%20", "99999999999999999999")) {
+                assertEquals(400, get(server, "/search?q=apples&limit=" + odd).statusCode(), "limit=" + odd);
+                assertEquals(400, get(server, "/search?q=apples&offset=" + odd).statusCode(), "offset=" + odd);
+            }
+            assertEquals(200, get(server, "/search?q=apples&limit=05&offset=0").statusCode(), "leading zeros are still a number");
         }
     }
 
