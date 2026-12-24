@@ -104,11 +104,21 @@ garbage collector ran. Memory maps can come back if Sift moves to Java 22, whose
   and b = 0.75 to start, until the Cranfield runs say otherwise. A phrase scores like a term that occurs as often
   as the phrase does, with its terms' rareness added up. Equal scores go to the lower document number, so results
   never shuffle between runs. Later, a PageRank score from the crawl's link graph as a small boost.
-- **Top results without scoring everything.** Documents are visited in order across all of a query's terms (WAND):
-  a document whose best possible score can't reach the current top 10 is skipped without being scored. A test
-  checks it returns exactly what scoring every document would, and the benchmark reports how many documents it
-  skipped.
-- **Snippets.** The stretch of text with the most query words, with those words highlighted.
+- **Top results without scoring everything (WAND, Broder and others, 2003).** Each term knows the most it can add
+  to a score: BM25's count part only approaches k1 + 1, so a term never adds more than its rareness times k1 + 1
+  (plus a hair, so rounding can't undercut it). The search keeps one cursor per term, sorted by the document each
+  is on, and adds up their bounds in that order until the total beats the current tenth-best score. The document
+  where that happens is the first that could make the top ten, so everything before it is skipped unscored. The
+  first 1,000 matches are always scored, so the count is exact up to 1,000 and "at least" past it, as in Lucene.
+  WAND runs when the query as a whole is an OR, as in the any-word mode; a query that requires every word only
+  visits pages that have all of them anyway. Its tests run 152 queries over 4,000 made-up pages with words drawn
+  the way real text draws them (Zipf's law), in memory and on disk with deleted pages, and check the results are
+  exactly what scoring every page gives (same pages, same order, same scores) while scoring under half as many.
+  The benchmark will report how much it skips on real text.
+- **Snippets.** Up to 30 words: the stretch with the most different query words, then the most matches, centred
+  and cut to 300 characters at most without cutting a match, with "…" where text was left out. The words are
+  matched with the index's own analyzer, so a search for "apple" marks "Apples", and words after a minus aren't
+  marked. Only the first 100,000 characters of a page are looked at, so a huge page can't slow a search down.
 
 ### 4. Crawler
 
@@ -161,9 +171,21 @@ letting two requests to one site overlap, or turning off the near-duplicate chec
 
 ### 5. Server
 
-- The JDK's built-in HTTP server on virtual threads. `GET /search?q=…` returns JSON (results, snippets, timings),
-  and `/` serves a small search page.
-- Many searches run at once. Each sees a fixed set of segments, and a new commit is picked up without a restart.
+- **Answers.** The JDK's built-in HTTP server, with a virtual thread per request. `GET /search?q=…` answers in
+  JSON: how many pages match and whether that count is exact, how long the search and the snippets took, and each
+  result's address, title, score and snippet, with the marked words as character ranges. `offset` and `limit` page
+  through the results. `GET /` is a search page built on the server, so it works without JavaScript.
+- **Safe to show.** Everything that comes from a page or a query is escaped, results only link to http and https
+  addresses, and the page's Content-Security-Policy lets nothing load but its own style sheet, named by its hash.
+  A bad request gets a 400 that says what's wrong: a query over 500 characters, a page size outside 1 to 50, an
+  offset past 1,000. Anything but GET and HEAD gets a 405.
+- **A new commit without a restart.** Each search reads one commit from start to finish. At most once a second,
+  before a search, the server checks for a newer commit and opens it; the old one closes once its last search
+  is done. A running search is never interrupted, because when a thread reading a file is interrupted, Java
+  closes the file for every thread reading it.
+- **Tests.** JSON and the page (including a page whose title is a script tag), paging, errors, a new commit picked
+  up between two searches, and 320 searches from 8 clients while a writer commits 25 times and merges, after
+  which every replaced commit has been closed.
 
 ## Measuring it
 
@@ -184,5 +206,5 @@ Porter's stemmer vocabulary (350 KB).
 - [x] Index in memory, BM25F, boolean and phrase queries, query parser.
 - [x] Segments on disk: compression, commits, deletes, merging, the crash test.
 - [x] Crawler: robots.txt, one request at a time per site, near-duplicates, WARC files, and a command line.
-- [ ] Server and search page, snippets, WAND.
+- [x] Server and search page, snippets, WAND.
 - [ ] Evaluation and benchmarks, then a README with real numbers.

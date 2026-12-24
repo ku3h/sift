@@ -83,6 +83,15 @@ public final class DiskIndex implements IndexReader, Closeable {
         }
     }
 
+    /**
+     * The generation of the latest commit in a folder, or 0 if it has none. It reads one small file, so a server can
+     * ask often whether a newer commit has replaced the one it's reading.
+     */
+    public static long latestGeneration(Path dir) throws IOException {
+        Commit commit = Commit.read(dir);
+        return commit == null ? 0 : commit.generation();
+    }
+
     /** Which commit this is: 0 for an empty index with no commit, then 1, 2, 3 and so on. */
     public long generation() {
         return generation;

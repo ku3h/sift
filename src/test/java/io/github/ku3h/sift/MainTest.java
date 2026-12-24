@@ -6,15 +6,21 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpServer;
+import io.github.ku3h.sift.analysis.Analyzer;
+import io.github.ku3h.sift.index.Document;
+import io.github.ku3h.sift.index.IndexWriter;
+import io.github.ku3h.sift.search.Snippet;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -79,6 +85,8 @@ class MainTest {
             assertTrue(search.out().startsWith("2 pages for \"apples\" ("), search.out());
             assertTrue(search.out().contains("\n 1. Apple pie  (") && search.out().contains("\n    " + site + "pie\n"), search.out());
             assertTrue(search.out().contains("\n 2. Tomato soup  ("), search.out());
+            assertTrue(search.out().contains("    Apples, butter, flour and a hot oven.\n"), "each result shows its snippet");
+            assertFalse(search.out().contains("\033["), "no bold when the output isn't a terminal");
             assertTrue(run("search", index.toString(), "title:apples").out().startsWith("1 page for \"title:apples\" ("));
             assertTrue(run("search", index.toString(), "\"apple pie\" OR soup").out().startsWith("3 pages for \"apple pie\" OR soup ("), "the pie and soup pages, and the home page, which links to the soup");
 
@@ -125,6 +133,37 @@ class MainTest {
         assertEquals(1, noWarc.status());
         assertEquals("sift: there's no file at " + dir.resolve("missing.warc.gz") + "\n", noWarc.err());
         assertFalse(Files.exists(dir.resolve("index")), "no index made for nothing");
+    }
+
+    @Test
+    void wrapsSnippetsAndMarksTheirWords() {
+        Snippet snippet = new Snippet("one two three four five six", List.of(new Snippet.Highlight(4, 7), new Snippet.Highlight(14, 18)));
+        assertEquals("one two\nthree four\nfive six", Main.wrap(snippet, 10, false));
+        assertEquals("one \033[1mtwo\033[0m three \033[1mfour\033[0m five six", Main.wrap(snippet, 80, true));
+        assertEquals("unbreakable-very-long-word\nend", Main.wrap(new Snippet("unbreakable-very-long-word end", List.of()), 10, false));
+    }
+
+    @Test
+    void serveNeedsAnIndexAndAPortThatExists() {
+        assertTrue(run("serve").err().startsWith("sift: serve needs one index folder"));
+        assertTrue(run("serve", dir.toString(), "--port", "70000").err().startsWith("sift: --port must be from 0 to 65535"));
+        Run none = run("serve", dir.toString(), "--port", "0");
+        assertEquals(1, none.status());
+        assertEquals("sift: there's no index at " + dir + "\n", none.err());
+    }
+
+    @Test
+    void serveSaysWhichAddressItCouldNotUse() throws Exception {
+        Path index = dir.resolve("index");
+        try (IndexWriter writer = IndexWriter.open(index, Analyzer.english())) {
+            writer.update(new Document("https://example.com/", "Home", "A page."));
+            writer.commit();
+        }
+        try (ServerSocket taken = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Run run = run("serve", index.toString(), "--port", Integer.toString(taken.getLocalPort()));
+            assertEquals(1, run.status());
+            assertTrue(run.err().startsWith("sift: can't listen on 127.0.0.1:" + taken.getLocalPort() + ": "), run.err());
+        }
     }
 
     @Test
