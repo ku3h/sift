@@ -6,8 +6,9 @@ Finds the pages that answer your question, best first. Sift is a search engine w
 polite crawler, an inverted index on disk, BM25 ranking and a small search server. It runs on the JDK alone, with no
 search libraries or services underneath.
 
-**Status:** just started (December 2026). The plan is in [docs/DESIGN.md](docs/DESIGN.md), and this README gets
-real numbers as each part lands.
+**Status:** being built one part at a time (December 2026). Done so far: the analyzer, which turns text into
+search terms. Its stemmer gives the same stem as Porter's reference version for all 23,531 words of his test
+vocabulary. The plan is in [docs/DESIGN.md](docs/DESIGN.md), and this README gets real numbers as each part lands.
 
 ## Build
 

@@ -28,13 +28,16 @@ crawler ─► pages ─► analyzer ─► index writer ─► segments on disk
 ### 1. Analyzer: text to terms
 
 - Splits text into words: runs of letters and digits. Apostrophes inside a word are dropped ("don't" becomes
-  "dont") and a trailing "'s" goes ("Kush's" becomes "kush").
+  "dont") and a trailing "'s" goes ("Kush's" becomes "kush"). Each Chinese character is a word of its own, and
+  words over 64 characters (encoded data, mostly) are skipped.
 - Folds case and accents ("Café" becomes "cafe") after Unicode compatibility normalization (NFKD), so "ﬁle"
-  written with a ligature matches "file".
+  written with a ligature matches "file". Accents come off Latin letters only; in other scripts marks can be part
+  of the spelling.
 - Drops a short list of very common words ("the", "of", "and"), but keeps their place in the count, so
   positions still say how far apart the remaining words were.
-- Stems with Porter's 1980 algorithm, so "connect", "connected", "connecting" and "connection" all become
-  "connect".
+- Stems with Porter's 1980 algorithm, in the reference version he publishes, so "connect", "connected",
+  "connecting" and "connection" all become "connect". Words with digits aren't stemmed. A test checks every word
+  of Porter's 23,531-word test vocabulary against his reference output.
 - Keeps each word's position (for phrase queries) and where it sat in the original text (for highlighting).
 
 The same analyzer reads documents and queries, so both sides agree on what a term is.
@@ -96,19 +99,20 @@ Segments are read through memory maps (`FileChannel.map`), so the operating syst
 
 - **Ranking quality.** The Cranfield collection: 1,400 abstracts of aerodynamics papers, 225 queries, and
   relevance judgments made by people. Reported as MAP, nDCG@10 and precision at 10, for TF-IDF, BM25, and BM25
-  with and without stemming, so each part's effect shows.
+  with and without stemming and stopwords, so each part's effect shows.
 - **Speed and size.** A large corpus (Simple English Wikipedia, about a quarter of a million articles): documents
   indexed per second, index size against the raw text, and query time at the median, 95th and 99th percentile,
   with and without WAND.
 
-Test collections and corpora are downloaded by a script and never committed.
+Test collections and corpora are downloaded by a script and never committed. The only test data in the repo is
+Porter's stemmer vocabulary (350 KB).
 
 ## Order of work
 
-1. Plan and Maven build.
-2. Analyzer: tokenizer, stopwords, Porter stemmer.
-3. Index in memory, BM25, boolean and phrase queries, query parser.
-4. Segments on disk: compression, memory maps, commits, merging, the crash test.
-5. Crawler.
-6. Server and search page, snippets, WAND.
-7. Evaluation and benchmarks, then a README with real numbers.
+- [x] Plan and Maven build.
+- [x] Analyzer: words, folding, stopwords, Porter stemmer.
+- [ ] Index in memory, BM25, boolean and phrase queries, query parser.
+- [ ] Segments on disk: compression, memory maps, commits, merging, the crash test.
+- [ ] Crawler.
+- [ ] Server and search page, snippets, WAND.
+- [ ] Evaluation and benchmarks, then a README with real numbers.
